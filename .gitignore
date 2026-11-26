@@ -1,0 +1,9 @@
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.agent-tmp/
+config/settings.yaml
+config/markdownlint*.jsonc
+instructions/custom-*.md

@@ -1,0 +1,163 @@
+---
+title: "Document specification catalog adapter instruction"
+description: >-
+  Provides the executable work instruction for discovering, disambiguating, and binding document specifications from a configured catalog during Markdown authoring. Covers dynamic root resolution, progressive catalog lookup, full contract reading, mandatory missing-specification holds, semantic discovery metadata binding, standalone and native surface projection selection, external client attribution rules, and operational staging classification. Preserves strict read-only protection of the specification library while verifying required, conditional, and optional content obligations before returning an actionable contract packet to the governing authoring procedure.
+topics:
+  - "work-instruction"
+  - "specification-adapter"
+  - "specification-discovery"
+  - "progressive-disclosure"
+  - "frontmatter-contract"
+  - "document-projections"
+  - "document-classification"
+  - "deviation-handling"
+use_when:
+  - "An author executing the governing document authoring procedure must discover and bind a specification from the configured catalog."
+  - "Multiple candidate document specifications overlap and require progressive disambiguation before loading full specification bodies."
+  - "A reviewer is verifying missing-specification holds, metadata purity obligations, projection rules, or operational staging eligibility."
+not_for:
+  - "Orchestrating the overall specification-agnostic document authoring workflow, Markdown formatting rules, or file writing."
+  - "Creating, editing, refactoring, or maintaining specifications inside the read-only specification collection."
+  - "Governing configuration file schemas, override precedence, or architectural layer boundaries."
+---
+
+# Document specification catalog adapter instruction
+
+**Specification ID:** `WORK-INSTRUCTION@core`.
+
+## Task and applicability
+
+This work instruction defines the single bounded, repeatable task of discovering, disambiguating, binding, and enforcing a document specification from the configured `doc-specs` collection during Step `DAP-02` of [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md).
+
+- **Task and intended output:** Given an authorized document request and a validated `doc-creator` configuration context, produce a complete specification-binding packet containing the confirmed specification identity and relative path, extracted content obligations, finished-document frontmatter and projection contract, external-client inclusion determination, and operational staging classification.
+- **Trigger:** Invoked during Step `DAP-02` of [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md) whenever `node <doc-creator-root>/scripts/doc-creator.node.mjs --resolve-specs` resolves `specifications.adapter` to this instruction file.
+- **Covered item and station:** The configured read-only `doc-specs` collection located at `<specifications.root>` (Markdown document specifications organized across families `00-governance/` through `05-evidence/`, indexed by Tier-1 `INDEX.csv` and Tier-2 `CATALOG.json`).
+- **Task limits:** Covers read-only specification discovery, contract interpretation, finished-document metadata and projection binding, and staging-eligibility classification only. Excludes general GFM hygiene, file writing, staging catalog indexing, Option 2A CLI validation execution, and authoring or modifying files inside `<specifications.root>`.
+
+## Authorization and preparation
+
+### Role competence and execution authority
+
+- **Eligible role:** `Author` (agent or operator executing an active document request under [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md)).
+- **Execution-time authorization:** Existence of this instruction confers zero authority to write files, waive a missing specification, or edit `<specifications.root>`. Execution requires an active request passing Step `DAP-01` of the governing procedure; releasing a missing-specification hold (`HOLD-SPEC-01`) requires explicit written authorization from the `Requester`.
+
+### Work-item confirmation and technical references
+
+Confirm the exact specification collection and configuration before inspecting any candidate contract:
+
+1. Execute `node <doc-creator-root>/scripts/doc-creator.node.mjs --resolve-specs` (passing `--workspace <dir>` when operating inside a workspace) and verify exit `0` with deterministic JSON `{ "root", "adapter", "catalog" }`. Never hardcode machine-local absolute home paths.
+1. Confirm `adapter` points to this file, `root` resolves to a readable non-symlink directory, and `<specifications.root>/<specifications.catalog>` (`INDEX.csv`) is present and readable.
+
+Required read-only tools and technical references:
+
+- `node` and `<doc-creator-root>/scripts/doc-creator.node.mjs` (`--resolve-specs`).
+- `<specifications.root>/INDEX.csv`: Compact RFC 4180 Tier-1 discovery catalog with exact 5-column header `family,type,title,path,summary`.
+- `<specifications.root>/CATALOG.json`: Derived Tier-2 discovery catalog containing family metadata, summaries, faceted `topics`, `use_when`, `not_for`, and `projections`.
+- `<specifications.root>/authoring/families.json`: Authoritative family boundary registry (consult only when family placement boundaries require disambiguation).
+- Confirmed `<specifications.root>/<family>/<spec-file>.spec.md` contract file(s).
+
+### Readiness checks and hazard controls
+
+- **Read-only integrity (mandatory control):** `<specifications.root>` and every file inside it are strictly read-only at all times. Never create, modify, rename, delete, or reformat any file beneath `<specifications.root>`.
+- **Progressive-disclosure discipline:** Never read all specification files or load full bodies of unconfirmed candidates; follow strict Tier-1 -> Tier-2 -> full-read escalation to prevent context distortion and misselection.
+- **Fact-grounding boundary:** A specification defines structural obligations only; it never supplies project facts, approvals, or completed operational records.
+- **Inapplicable controls:** Physical equipment hazards and pre-work mechanical signoffs do not apply to read-only catalog lookup; read-only filesystem protection, strict progressive disclosure, and `HOLD-SPEC-01` replace them as the active task controls.
+
+## Detailed method
+
+Execute steps `DSI-01` through `DSI-06` in strict sequence. Every conditional branch MUST resolve to a defined next step, hold, stop, or escalation.
+
+| Step ID | Action | Expected observation or check | Failure or deviation route |
+| --- | --- | --- | --- |
+| `DSI-01` | Run `node <doc-creator-root>/scripts/doc-creator.node.mjs --resolve-specs [--workspace <dir>]` and read `<specifications.root>/<specifications.catalog>` (`INDEX.csv`). | Exit `0`, real non-symlink paths, and exact 5-column header `family,type,title,path,summary`. | Non-zero exit or missing file -> STOP (`DEV-01`); schema mismatch -> STOP (`DEV-03`). |
+| `DSI-02` | Scan `INDEX.csv` rows by matching the requested document's purpose, intended decision/action, and scope boundary (not filename keywords alone) against `family`, `type`, `title`, and `summary`. | Shortlist of plausible candidate specifications with relative paths inside `<specifications.root>`. | `0` candidates -> STOP at `HOLD-SPEC-01` (`DEV-02`). `1+` candidates -> proceed to `DSI-03`. |
+| `DSI-03` | Inspect Tier-2 metadata (`topics`, `use_when`, `not_for`, `projections`) for shortlisted candidates in `<specifications.root>/CATALOG.json`, or read only the leading YAML frontmatter block (`---` to `---`) of each shortlisted `.spec.md` file when `CATALOG.json` is unavailable or full `description` prose is needed. | Exactly `1` candidate satisfies `use_when` and violates zero `not_for` exclusions. | `0` valid matches -> STOP at `HOLD-SPEC-01` (`DEV-02`). Unresolved tie -> escalate to `Requester` (`DEV-04`). Exactly `1` valid match -> proceed to `DSI-04`. |
+| `DSI-04` | Read the single confirmed `.spec.md` file completely from line `1` to EOF. Extract `Specification ID`, scope boundaries, authoring inputs, unresolved-fact rules, Required / Conditional / Optional section roles, MUST / SHOULD / MAY obligations, content definitions, and quality criteria. | Complete checklist of mandatory and conditional content obligations plus explicit list of missing project facts. | Unreadable, missing, symlinked, or malformed `.spec.md` -> STOP (`DEV-01`). Contract excludes the request -> STOP (`DEV-02`). |
+| `DSI-05` | Bind the finished-document metadata, specification-provenance marker, projection, and external-client contracts using the rules in `Finished-document contract rules` below. | Unambiguous frontmatter schema (or native-surface projection contract), exact H1 requirement, mandatory `**Specification ID:**` body marker rule, and external-client inclusion determination. | Request conflicts with mandatory specification constraints -> escalate to `Requester` (`DEV-04`). |
+| `DSI-06` | Classify the confirmed document type against `Operational staging classification matrix` below, verify `<specifications.root>` remains unmodified, and return the complete specification-binding packet to `DAP-02`. | Confirmed classification (`staging-eligible` vs. `excluded / explicit-path-only`) and clean read-only state. | Ambiguous operational vs. point-in-time boundary -> classify conservatively as `excluded / explicit-path-only` and request explicit output path (`DEV-04`). |
+
+### Finished-document contract rules
+
+Apply these binding `doc-specs` rules during `DSI-05`:
+
+1. **Semantic-Discovery YAML frontmatter (`FM-01`):** Required at the top of every standalone Markdown finished document, enclosed between `---` delimiter lines in exact key order:
+    - `title`: Double-quoted string (`3` to `160` characters) matching the document's single GFM H1 heading verbatim.
+    - `description`: `60` to `140` neutral retrieval words with a leading sentence of `8` to `22` words stating the document's scope and purpose.
+    - `topics`: Sequence of `3` to `12` lowercase `kebab-case` domain terms.
+    - `use_when`: Sequence of `2` to `6` neutral task conditions describing when a reader or agent should select the document.
+    - `not_for`: Conditional sequence of `1` to `5` grounded exclusions; MUST be omitted completely when empty rather than written as an empty array.
+1. **Semantic purity (`FM-02`):** Frontmatter values MUST exclude internal rule or specification identifiers, version strings, commit hashes, filesystem paths, filenames or file extensions, build metadata, and unresolved template delimiters. Scope boundaries, triggers, authority, maintenance ownership, and specification provenance belong strictly in the document body (while corpus-level changelog/VCS versioning and declared default maintainer MAY be inherited when governed inside a unified operational corpus).
+1. **Specification provenance marker (`Specification ID`):** Every standalone or supported native-surface document created from `doc-specs` MUST include a brief body marker identifying the bound specification's exact `Specification ID` extracted in `DSI-04`, formatted verbatim as ``**Specification ID:** `<SPEC-ID>`.`` (for example, ``**Specification ID:** `GUIDE@core`.``). Place this marker as a single standalone line immediately below the document's single GFM H1 heading, separated by single blank lines above and below. Never place the `Specification ID` inside YAML frontmatter (preserving `FM-02`).
+1. **Required, Conditional, and Optional semantics:**
+    - **Required** content MUST appear in every finished document of that type.
+    - **Conditional** content MUST appear whenever its stated predicate holds and SHOULD be omitted (or explicitly attested only when required by the specification) when the predicate does not hold.
+    - **Optional** content MAY be included to improve clarity without obscuring required content.
+    - **MUST** and **MUST NOT** express strict requirements and prohibitions; **SHOULD** expresses the standard choice requiring documented justification for departure; **MAY** expresses an explicit option.
+1. **Standalone vs. native-surface projections:** Check the confirmed specification's projection table before drafting. Apply the **standalone** projection (mandatory 5-key `FM-01`/`FM-02` YAML frontmatter, matching single H1, and `3`–`4` segment `kebab-case` `.md` filename) by default. Apply an `FM-01` **native-surface** projection (`AGENTS.md` or `PLAN.md`) only when the specification defines it and the request explicitly targets it, requiring `FM-01`/`FM-02`, a single matching H1, and `--check-doc`. `README.md`, `CHANGELOG.md`, `SKILL.md`, and `LICENSE.md` follow their external native contracts and are excluded from `FM-01` and `--check-doc`.
+1. **External-client conditional rule:** Include the `Client or receiving party` element in the identity or scope section ONLY when a named external party commissions or receives the work, stating that party's established name and relationship (such as client or receiving organization). Omit it for internal documents unless a specific project policy requires explicit negative attestation. Never invent a party, and never place a party name in the specification ID, filename, or document type name.
+
+### Operational staging classification matrix
+
+Apply this classification during `DSI-06` so Step `DAP-03` and Step `DAP-05` of [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md) route outputs safely without polluting reusable operational staging catalogs:
+
+| `doc-specs` family or artifact class | Staging eligibility | Routing rule |
+| --- | --- | --- |
+| `00-governance/` (policies, internal standards, engineering guides) | `staging-eligible` | Eligible for configured `output.staging_root` (and staging `INDEX.csv`) when no explicit destination path is supplied. |
+| `01-processes/` (lifecycle processes, operational runbooks, playbooks, standard operating procedures, work instructions) | `staging-eligible` | Eligible for configured `output.staging_root` when no explicit destination path is supplied. |
+| `02-plans/` (durable operational, continuity, maintenance, and assurance baselines) | `staging-eligible` (conditional on reusable operational scope) | Eligible for `output.staging_root` only when intended as a durable reusable operational baseline; project-specific or one-time execution plans require an explicit output path. |
+| `03-specifications/` (reusable architecture descriptions, interface/design specifications, reference guides) | `staging-eligible` (conditional on reusable operational scope) | Eligible for `output.staging_root` only when intended as a reusable operational reference; product- or project-specific specifications require an explicit output path. |
+| `04-control/` (registers, decision logs, matrices, change/service requests) | `excluded / explicit-path-only` | Never stage into a reusable operational staging catalog; require an explicit authorized project or workspace output path. |
+| `05-evidence/` (logs, execution records, incident reports, audit reports, assessment evidence, review records, test reports, release notes, handoffs) | `excluded / explicit-path-only` | Strictly non-operational point-in-time evidence; never stage into a reusable operational staging catalog; require an explicit authorized output path. |
+| Supported native-surface projections and Layer 1 documents (`doc-creator/`) | `excluded / explicit-path-only` | If the explicit path is inside staging, enter `H-03` and request a path outside the staging tree. |
+| Ephemeral artifacts (research findings summaries, drafts, scratch notes, conversation transcripts) | `excluded / explicit-path-only` | Never stage into a reusable operational staging catalog; require an explicit authorized output path. |
+
+Exclusion from operational staging does not forbid authoring the document under its matching `doc-specs` specification; it requires writing strictly to an explicit authorized output path rather than a reusable operational staging inbox.
+
+## Quality and deviation control
+
+### In-process and final acceptance checks
+
+| Check ID | Stage | Assessable acceptance criterion | Response to failure |
+| --- | --- | --- | --- |
+| `CHK-01` | `DSI-01` | `--resolve-specs` exits `0` with non-symlink `root`, `adapter`, `catalog`, and `INDEX.csv` header equals `family,type,title,path,summary`. | Stop immediately (`DEV-01` or `DEV-03`); do not guess catalog locations or column layouts. |
+| `CHK-02` | `DSI-02`–`DSI-03` | Progressive disclosure followed strictly (`INDEX.csv` first, `CATALOG.json` or leading YAML frontmatter for every shortlisted candidate, and full body only for the confirmed specification). | Discard ungrounded assumptions and re-run Tier-1/Tier-2 selection cleanly before binding. |
+| `CHK-03` | `DSI-02`–`DSI-03` | Exactly one confirmed `.spec.md` satisfies the request's purpose and violates zero `not_for` exclusions. | On `0` matches, stop at `HOLD-SPEC-01` (`DEV-02`); on unresolved tie, pause and escalate (`DEV-04`). |
+| `CHK-04` | `DSI-04`–`DSI-06` | All Required and applicable Conditional obligations, `FM-01`/`FM-02` frontmatter, any supported native-surface projection, mandatory body `**Specification ID:**` marker, external-client rule, and staging classification are bound explicitly with zero invented facts. | Resolve ambiguity with `Requester` (`DEV-04`) before returning packet to `DAP-02`. |
+| `CHK-05` | Final handoff | `<specifications.root>` remains completely unmodified, zero holds remain unapproved, and complete binding packet satisfies `DAP-03` entry criteria. | Block handoff; report exact gap or integrity defect (`DEV-01` / `DEV-02`). |
+
+### Mandatory hold point (`HOLD-SPEC-01`)
+
+- **Trigger:** Zero specifications in `<specifications.root>/INDEX.csv` (confirmed through Tier-2 `CATALOG.json` or leading frontmatter `not_for` checks) match the requested document's purpose and scope boundary.
+- **Mandatory action:** **MUST STOP IMMEDIATELY** and notify the `Requester`. Proceed only with a matching specification.
+- **Release authority and evidence:** Resume selection after written `Requester` direction identifying an applicable existing specification or correcting the request scope. Confirm the match through `DSI-02`–`DSI-04`.
+
+### Deviation routes
+
+1. **`DEV-01` (Missing, symlinked, or unreadable specification resources or write-boundary threat):** Halt immediately, preserve `<specifications.root>` untouched, report the exact failing path or `--resolve-specs` error to the `Requester` and `Documentation Authority`, and resume only after integrity is restored and `CHK-01` passes.
+1. **`DEV-02` (No matching specification — `HOLD-SPEC-01`):** Stop before binding, report each inspected candidate's exclusion to the `Requester`, and require the release evidence above.
+1. **`DEV-03` (Catalog schema mismatch):** Stop, report the observed and expected catalog headers to the `Documentation Authority`, and resume only after `CHK-01` passes.
+1. **`DEV-04` (Candidate tie, contract conflict, or staging-classification ambiguity):** Pause before drafting, present the concrete options and trade-offs to the `Requester`, and resume only after explicit confirmation of deliverable type, scope adaptation, or explicit output path.
+
+## Completion and handoff
+
+### Cleanup and final condition
+
+Confirm that zero temporary files, edits, or metadata changes were made anywhere inside `<specifications.root>` (strict read-only invariant).
+
+### Deliverable and handoff criteria
+
+Hand back the completed specification-binding packet to the `Author` at Step `DAP-02` of [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md) for immediate entry into Step `DAP-03`. Acceptance of the handoff requires all four verified items below (serving as the final acceptance check):
+
+1. Confirmed `Specification ID` and relative `.spec.md` path inside `<specifications.root>`.
+1. Extracted Required, applicable Conditional, and Optional section-role obligations, normative constraints, and explicit inventory of any unresolved project facts.
+1. Bound finished-document contract: `FM-01`/`FM-02` frontmatter and applicable projection, mandatory ``**Specification ID:** `<SPEC-ID>`.`` body provenance marker rule (excluding frontmatter), plus external-client inclusion or omission determination.
+1. Confirmed staging classification (`staging-eligible` vs. `excluded / explicit-path-only`) with `HOLD-SPEC-01` cleared by a verified match.
+
+### Required work records
+
+These recording instructions govern future executions of this task and do not assert that execution records or approvals already exist. The `Author` MUST capture the following items inside the governing procedure's completion record (`DAP-06` of [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md)):
+
+- Selected `Specification ID` and `.spec.md` relative path.
+- Tier-1 and Tier-2 selection evidence.
+- Exact written `Requester` release attribution if `HOLD-SPEC-01` or `DEV-04` occurred.
+- Final operational staging classification (`staging-eligible` vs. `excluded / explicit-path-only`).

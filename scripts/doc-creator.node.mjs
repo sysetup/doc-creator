@@ -1,0 +1,3698 @@
+/**
+ * Layer-1 document generator CLI for Control Panel validation, specification
+ * resolution, Option 2A Markdown validation, and generic RFC 4180 catalog
+ * management.
+ *
+ * Usage:
+ *   node doc-creator.node.mjs --help
+ *   node doc-creator.node.mjs --version
+ *   node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>]
+ *   node doc-creator.node.mjs --settings-get <dot.path> [--config-dir <dir>] [--workspace <dir>]
+ *   node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>]
+ *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
+ *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--revise] [--exception <record>]
+ *   node doc-creator.node.mjs --check-index --root <dir>
+ *   node doc-creator.node.mjs --write-index --root <dir>
+ */
+
+import {spawnSync} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+/** First-party semantic version of the Layer-1 CLI. */
+export const VERSION = '1.0.0';
+
+/** Maximum regular file size accepted for YAML and Markdown inputs (1 MiB). */
+export const MAX_FILE_BYTES = 1048576;
+
+/** Bounded subprocess timeout in milliseconds for optional markdownlint-cli2. */
+export const DEFAULT_MARKDOWNLINT_TIMEOUT_MS = 15000;
+
+const SCRIPT_FILE = fileURLToPath(import.meta.url);
+const SCRIPT_DIR = path.dirname(SCRIPT_FILE);
+const DEFAULT_CONFIG_DIR = path.resolve(SCRIPT_DIR, '../config');
+const UTF8_DECODER = new TextDecoder('utf-8', {fatal: true});
+
+const LAYER1_SCHEMA = Object.freeze({
+  brand: Object.freeze({
+    ascii: 'string',
+    tagline: 'string',
+    website: 'string',
+  }),
+  document: Object.freeze({
+    classification: 'string',
+    date_format: 'string',
+    id_prefix: 'string',
+    review_cycle_months: 'positive_int',
+    timestamp_format: 'string',
+  }),
+  host: Object.freeze({
+    alias: 'string',
+    timezone: 'string',
+  }),
+  maintainer: Object.freeze({
+    actor: 'string',
+    id: 'string',
+    name: 'string',
+    role: 'string',
+  }),
+  organization: 'string',
+  output: Object.freeze({
+    file_mode: 'octal_mode',
+    operations_catalog: 'nullable_string',
+    staging_root: 'nullable_string',
+  }),
+  specifications: Object.freeze({
+    adapter: 'string',
+    catalog: 'string',
+    root: 'string',
+  }),
+  validators: Object.freeze({
+    markdownlint_config: 'nullable_string',
+  }),
+});
+
+const OCTAL_MODE_RE = /^06[04]0$/;
+const DOT_PATH_RE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
+const DIR_SEGMENT_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
+const DOC_BASENAME_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,3}\.md$/;
+const TOPIC_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const JSON_NUMBER_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+
+const NATIVE_SURFACE_BASENAMES = new Set([
+  'AGENTS.md',
+  'PLAN.md',
+]);
+
+const REQUIRED_FRONTMATTER_KEYS = Object.freeze([
+  'title',
+  'description',
+  'topics',
+  'use_when',
+]);
+const OPTIONAL_FRONTMATTER_KEYS = Object.freeze([
+  ...REQUIRED_FRONTMATTER_KEYS,
+  'not_for',
+]);
+
+const CATALOG_HEADER = Object.freeze(['domain', 'title', 'path', 'summary']);
+const CATALOG_HEADER_LINE = CATALOG_HEADER.join(',');
+
+const TEMPLATE_DELIM_RE = /(?:\{\{|\}\}|\{%|%\})/;
+const SPEC_ID_RE = /\b[A-Z][A-Z0-9-]*@[a-z][a-z0-9-]*\b/;
+const INTERNAL_RULE_ID_RE =
+  /(?!\b(?:SHA|AES|UTF|ISO|IEC|IEEE|RFC|TLS|SSH|RSA|ANSI|NIST|FIPS|CVE|CWE)-)\b(?:[A-Z]{2,6}-\d{2,4}|[A-Z]\d-\d{3}|MD\d{3})\b/;
+const VERSION_STRING_RE =
+  /\bv\d+(?:\.\d+)*\b|\b\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?\b|\b(?:version|edition|revision)\s+\d+(?:\.\d+)*\b/i;
+const HASH_FULL_RE = /\b[0-9a-f]{40,64}\b/i;
+const HASH_PREFIXED_RE = /\b(?:sha(?:256|512|1)?|commit|git)[:@\s]+[0-9a-f]{7,64}\b/i;
+const HASH_SHORT_RE = /\b(?=[0-9a-f]{7,39}\b)(?=.*\d)(?=.*[a-f])[0-9a-f]{7,39}\b/;
+const HOME_PATH_RE = /\$HOME\b|\$\{HOME\}|~\/|%USERPROFILE%/;
+const ABS_UNIX_PATH_RE =
+  /(?:^|[\s("'`])\/(?:home|etc|var|usr|opt|tmp|run|srv|root|proc|sys|dev|bin|sbin|lib|mnt|media)\b|(?:^|[\s("'`])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+/;
+const REL_PATH_PREFIX_RE = /(?:^|[\s("'`])\.\.?\/[A-Za-z0-9._-]+/;
+const WIN_PATH_RE = /\b[A-Za-z]:\\/;
+const NUMBERED_DIR_RE = /\b\d{2}-[a-z][a-z0-9-]*\/?/;
+const TRAILING_SLASH_DIR_RE = /(?:^|[\s("'`])[a-z0-9._-]+\/(?=[\s,.;:)"'`]|$)/;
+const FILENAME_EXT_RE =
+  /\b[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:md|yaml|yml|json|jsonc|csv|toml|xml|mjs|cjs|ts|tsx|py|sh|bash|txt|lock|ini|cfg|conf|patch|log)\b|\B\.[a-z0-9_-]+\.(?:jsonc|json|yaml|yml|md)\b/i;
+const LOWERCASE_JS_FILENAME_RE = /\b[a-z][a-z0-9_-]*\.js\b/;
+
+/**
+ * Structured CLI error with deterministic exit status (`1` validation/missing,
+ * `2` usage/filesystem/symlink/prerequisite failure).
+ */
+export class CliError extends Error {
+  /**
+   * @param {number} exitCode
+   * @param {string} message
+   * @param {string[]} [details]
+   */
+  constructor(exitCode, message, details = []) {
+    super(message);
+    this.name = 'CliError';
+    this.exitCode = exitCode;
+    this.details = details;
+  }
+}
+
+/**
+ * Returns `fs.lstatSync` metadata or `null` when the entry does not exist.
+ * @param {string} targetPath
+ * @returns {fs.Stats | null}
+ */
+function lstatOrNull(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') {
+      return null;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new CliError(2, `Filesystem stat failed for ${targetPath}: ${reason}`);
+  }
+}
+
+/**
+ * Verifies a path exists as a non-symlink directory.
+ * @param {string} dirPath
+ * @param {string} label
+ * @returns {string}
+ */
+function assertRealDirectory(dirPath, label) {
+  const resolved = path.resolve(dirPath);
+  const st = lstatOrNull(resolved);
+  if (st === null) {
+    throw new CliError(2, `${label} does not exist: ${resolved}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new CliError(2, `${label} must not be a symlink: ${resolved}`);
+  }
+  if (!st.isDirectory()) {
+    throw new CliError(2, `${label} must be a directory: ${resolved}`);
+  }
+  return resolved;
+}
+
+/**
+ * Verifies a path exists as a non-symlink regular file.
+ * @param {string} filePath
+ * @param {string} label
+ * @returns {string}
+ */
+function assertRealFile(filePath, label) {
+  const resolved = path.resolve(filePath);
+  const st = lstatOrNull(resolved);
+  if (st === null) {
+    throw new CliError(2, `${label} does not exist: ${resolved}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new CliError(2, `${label} must not be a symlink: ${resolved}`);
+  }
+  if (!st.isFile()) {
+    throw new CliError(2, `${label} must be a regular file: ${resolved}`);
+  }
+  return resolved;
+}
+
+/**
+ * Verifies `targetPath` is contained within `anchorDir` and that no path
+ * segment under `anchorDir` is a symlink.
+ * @param {string} anchorDir
+ * @param {string} targetPath
+ * @param {string} label
+ * @param {boolean} [allowEqual]
+ * @returns {string}
+ */
+function assertContainedNoSymlink(anchorDir, targetPath, label, allowEqual = false) {
+  const base = path.resolve(anchorDir);
+  const target = path.resolve(targetPath);
+  const rel = path.relative(base, target);
+  if (rel === '') {
+    if (!allowEqual) {
+      throw new CliError(2, `${label} must resolve inside ${base}: ${target}`);
+    }
+    return target;
+  }
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new CliError(2, `${label} escapes containment root ${base}: ${target}`);
+  }
+  const parts = rel.split(path.sep);
+  let cur = base;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    const st = lstatOrNull(cur);
+    if (st === null) {
+      throw new CliError(2, `${label} does not exist: ${target}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new CliError(2, `${label} traverses a symlink at ${cur}`);
+    }
+  }
+  return target;
+}
+
+/**
+ * Checks every path segment from the common ancestor of `originDir` and
+ * `targetPath` down to `targetPath` to reject symlinked ancestors or targets.
+ * @param {string} originDir
+ * @param {string} targetPath
+ * @param {string} label
+ */
+function assertNoSymlinkFromCommonAncestor(originDir, targetPath, label) {
+  const originParts = path.resolve(originDir).split(path.sep);
+  const targetParts = path.resolve(targetPath).split(path.sep);
+  let commonLen = 0;
+  while (
+    commonLen < originParts.length &&
+    commonLen < targetParts.length &&
+    originParts[commonLen] === targetParts[commonLen]
+  ) {
+    commonLen += 1;
+  }
+  let cur = commonLen <= 1 ? path.sep : targetParts.slice(0, commonLen).join(path.sep);
+  for (let i = commonLen; i < targetParts.length; i += 1) {
+    cur = path.join(cur, targetParts[i]);
+    const st = lstatOrNull(cur);
+    if (st === null) {
+      throw new CliError(2, `${label} does not exist: ${targetPath}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new CliError(2, `${label} traverses a symlink at ${cur}`);
+    }
+  }
+}
+
+/**
+ * Checks whether a value is a plain key-value object.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Defines a data property without triggering prototype setters.
+ * @param {Record<string, unknown>} target
+ * @param {string} key
+ * @param {unknown} value
+ */
+function setOwnProperty(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Strict YAML 1.2 JSON-compatible subset parser.
+ * Rejects CR, tabs, NUL, Unicode line separators, directives, multiple
+ * documents, anchors, aliases, tags, merge keys, and duplicate mapping keys.
+ */
+export class StrictYamlParser {
+  /**
+   * Parses strict YAML text into plain JS values.
+   * @param {string} text
+   * @param {{allowDocumentStart?: boolean, controlPanel?: boolean}} [options]
+   * @returns {unknown}
+   */
+  static parse(text, options = {}) {
+    const parser = new StrictYamlParser(text, options);
+    return parser.parseDocument();
+  }
+
+  /**
+   * @param {string} text
+   * @param {{allowDocumentStart?: boolean, controlPanel?: boolean}} [options]
+   */
+  constructor(text, options = {}) {
+    this.text = text;
+    this.controlPanel = options.controlPanel === true;
+    this.allowDocumentStart = options.allowDocumentStart !== false;
+    this.lines = [];
+    this.index = 0;
+  }
+
+  /**
+   * Validates raw text hygiene and parses a single YAML document.
+   * @returns {unknown}
+   */
+  parseDocument() {
+    this.validateRawCharacters(this.text);
+    if (this.controlPanel && (!this.text.startsWith('---\n') || !this.text.endsWith('\n') ||
+        this.text.endsWith('\n\n') || / $/m.test(this.text))) {
+      throw new Error('Settings require a leading ---, no trailing spaces, and one final LF.');
+    }
+    const normalized = this.text.endsWith('\n') ? this.text.slice(0, -1) : this.text;
+    this.lines = normalized.length === 0 ? [] : normalized.split('\n');
+    this.index = 0;
+
+    this.skipIgnoredLines();
+    if (this.index >= this.lines.length) {
+      throw new Error('YAML input is empty.');
+    }
+
+    const firstLine = this.lines[this.index];
+    if (firstLine.startsWith('%')) {
+      throw new Error(`YAML directives are not allowed (line ${this.index + 1}).`);
+    }
+    if (this.isDocumentMarker(firstLine, '---')) {
+      if (!this.allowDocumentStart) {
+        throw new Error(`Unexpected document marker "---" (line ${this.index + 1}).`);
+      }
+      this.index += 1;
+      this.skipIgnoredLines();
+    }
+
+    if (this.index >= this.lines.length) {
+      throw new Error('YAML document contains no root value.');
+    }
+    const rootLine = this.lines[this.index];
+    this.rejectDisallowedTopMarker(rootLine, this.index + 1);
+
+    const rootIndent = this.countIndent(rootLine);
+    if (this.controlPanel && rootIndent !== 0) {
+      throw new Error('Root settings must start in the first column.');
+    }
+    const value = this.parseNode(rootIndent);
+
+    this.skipIgnoredLines();
+    if (this.index < this.lines.length) {
+      const trailing = this.lines[this.index];
+      if (this.isDocumentMarker(trailing, '...')) {
+        this.index += 1;
+        this.skipIgnoredLines();
+        if (this.index < this.lines.length) {
+          throw new Error(
+            `Multiple YAML documents are not allowed (line ${this.index + 1}).`,
+          );
+        }
+      } else if (this.isDocumentMarker(trailing, '---')) {
+        throw new Error(
+          `Multiple YAML documents are not allowed (line ${this.index + 1}).`,
+        );
+      } else {
+        throw new Error(`Unexpected trailing YAML content (line ${this.index + 1}).`);
+      }
+    }
+    return value;
+  }
+
+  /**
+   * Rejects BOM, NUL, CR, tabs, Unicode line separators, and control bytes.
+   * @param {string} raw
+   */
+  validateRawCharacters(raw) {
+    if (raw.startsWith('\uFEFF')) {
+      throw new Error('YAML input must not contain a UTF-8 BOM.');
+    }
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code === 0x00) {
+        throw new Error('YAML input must not contain NUL bytes.');
+      }
+      if (code === 0x0d) {
+        throw new Error('YAML input must not contain CR line endings.');
+      }
+      if (code === 0x09) {
+        throw new Error('YAML input must not contain tab characters.');
+      }
+      if (code === 0x85 || code === 0x2028 || code === 0x2029) {
+        throw new Error(
+          `YAML input must not contain Unicode line separator U+${code.toString(16).toUpperCase().padStart(4, '0')}.`,
+        );
+      }
+      if ((code < 0x20 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
+        throw new Error(
+          `YAML input contains disallowed control character U+${code.toString(16).toUpperCase().padStart(4, '0')}.`,
+        );
+      }
+    }
+  }
+
+  /**
+   * @param {string} line
+   * @param {string} marker
+   * @returns {boolean}
+   */
+  isDocumentMarker(line, marker) {
+    if (!line.startsWith(marker)) {
+      return false;
+    }
+    const rest = line.slice(marker.length);
+    return rest === '' || /^ +(?:#.*)?$/.test(rest);
+  }
+
+  /**
+   * @param {string} line
+   * @param {number} lineNo
+   */
+  rejectDisallowedTopMarker(line, lineNo) {
+    if (line.startsWith('%')) {
+      throw new Error(`YAML directives are not allowed (line ${lineNo}).`);
+    }
+    if (this.isDocumentMarker(line, '---')) {
+      throw new Error(`Multiple YAML documents are not allowed (line ${lineNo}).`);
+    }
+    if (this.isDocumentMarker(line, '...')) {
+      throw new Error(`Unexpected document end marker (line ${lineNo}).`);
+    }
+  }
+
+  /**
+   * Advances past blank lines and full-line comments.
+   */
+  skipIgnoredLines() {
+    while (this.index < this.lines.length) {
+      const line = this.lines[this.index];
+      if (/^ *(?:#.*)?$/.test(line)) {
+        this.index += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  /**
+   * Counts leading ASCII spaces.
+   * @param {string} line
+   * @returns {number}
+   */
+  countIndent(line) {
+    let i = 0;
+    while (i < line.length && line[i] === ' ') {
+      i += 1;
+    }
+    return i;
+  }
+
+  /**
+   * Parses a mapping, sequence, or scalar node at `expectedIndent`.
+   * @param {number} expectedIndent
+   * @returns {unknown}
+   */
+  parseNode(expectedIndent) {
+    const line = this.lines[this.index];
+    const lineNo = this.index + 1;
+    this.rejectDisallowedTopMarker(line, lineNo);
+    const content = line.slice(expectedIndent);
+
+    if (content === '-' || content.startsWith('- ')) {
+      return this.parseSequence(expectedIndent);
+    }
+    if (this.isMappingLine(content)) {
+      return this.parseMapping(expectedIndent);
+    }
+    this.index += 1;
+    return this.parseInlineValue(content, lineNo);
+  }
+
+  /**
+   * Parses a block sequence at `seqIndent`.
+   * @param {number} seqIndent
+   * @returns {unknown[]}
+   */
+  parseSequence(seqIndent) {
+    const items = [];
+    while (this.index < this.lines.length) {
+      this.skipIgnoredLines();
+      if (this.index >= this.lines.length) {
+        break;
+      }
+      const line = this.lines[this.index];
+      const lineNo = this.index + 1;
+      if (this.isDocumentMarker(line, '---') || this.isDocumentMarker(line, '...')) {
+        break;
+      }
+      if (line.startsWith('%')) {
+        throw new Error(`YAML directives are not allowed (line ${lineNo}).`);
+      }
+      const indent = this.countIndent(line);
+      if (indent < seqIndent) {
+        break;
+      }
+      if (indent > seqIndent) {
+        throw new Error(`Unexpected indentation in sequence (line ${lineNo}).`);
+      }
+      const content = line.slice(indent);
+      if (!(content === '-' || content.startsWith('- '))) {
+        break;
+      }
+
+      const afterDash = content.length === 1 ? '' : content.slice(2);
+      const trimmedAfter = afterDash.trimStart();
+
+      if (trimmedAfter === '' || trimmedAfter.startsWith('#')) {
+        this.index += 1;
+        this.skipIgnoredLines();
+        if (this.index >= this.lines.length) {
+          throw new Error(`Empty sequence entry is not allowed (line ${lineNo}).`);
+        }
+        const childIndent = this.countIndent(this.lines[this.index]);
+        if (childIndent <= seqIndent) {
+          throw new Error(`Empty sequence entry is not allowed (line ${lineNo}).`);
+        }
+        items.push(this.parseNode(childIndent));
+        continue;
+      }
+
+      if (this.isBlockScalarHeader(trimmedAfter, lineNo)) {
+        this.index += 1;
+        items.push(this.parseBlockScalar(trimmedAfter, seqIndent, lineNo));
+        continue;
+      }
+
+      if (this.isMappingLine(trimmedAfter)) {
+        const inlineIndent = seqIndent + 2 + (afterDash.length - trimmedAfter.length);
+        items.push(this.parseInlineMappingInSequence(trimmedAfter, inlineIndent, lineNo));
+        continue;
+      }
+
+      this.index += 1;
+      items.push(this.parseInlineValue(trimmedAfter, lineNo));
+    }
+    return items;
+  }
+
+  /**
+   * Parses a mapping starting inline on a sequence `- key: val` line.
+   * @param {string} firstContent
+   * @param {number} mapIndent
+   * @param {number} firstLineNo
+   * @returns {Record<string, unknown>}
+   */
+  parseInlineMappingInSequence(firstContent, mapIndent, firstLineNo) {
+    const obj = {};
+    const seen = new Set();
+    const firstEntry = this.splitMappingEntry(firstContent, firstLineNo);
+    seen.add(firstEntry.key);
+    this.index += 1;
+    const firstValue = this.parseMappingValue(firstEntry.rest, mapIndent, firstLineNo);
+    setOwnProperty(obj, firstEntry.key, firstValue);
+    this.parseMappingEntriesInto(obj, seen, mapIndent);
+    return obj;
+  }
+
+  /**
+   * Parses a block mapping at `mapIndent`.
+   * @param {number} mapIndent
+   * @returns {Record<string, unknown>}
+   */
+  parseMapping(mapIndent) {
+    const obj = {};
+    const seen = new Set();
+    this.parseMappingEntriesInto(obj, seen, mapIndent);
+    return obj;
+  }
+
+  /**
+   * Populates mapping entries at `mapIndent` into `obj`.
+   * @param {Record<string, unknown>} obj
+   * @param {Set<string>} seen
+   * @param {number} mapIndent
+   */
+  parseMappingEntriesInto(obj, seen, mapIndent) {
+    while (this.index < this.lines.length) {
+      this.skipIgnoredLines();
+      if (this.index >= this.lines.length) {
+        break;
+      }
+      const line = this.lines[this.index];
+      const lineNo = this.index + 1;
+      if (this.isDocumentMarker(line, '---') || this.isDocumentMarker(line, '...')) {
+        break;
+      }
+      if (line.startsWith('%')) {
+        throw new Error(`YAML directives are not allowed (line ${lineNo}).`);
+      }
+      const indent = this.countIndent(line);
+      if (indent < mapIndent) {
+        break;
+      }
+      if (indent > mapIndent) {
+        throw new Error(`Unexpected indentation in mapping (line ${lineNo}).`);
+      }
+      const content = line.slice(indent);
+      if (content === '-' || content.startsWith('- ')) {
+        break;
+      }
+
+      const entry = this.splitMappingEntry(content, lineNo);
+      if (seen.has(entry.key)) {
+        throw new Error(`Duplicate YAML key "${entry.key}" (line ${lineNo}).`);
+      }
+      seen.add(entry.key);
+      this.index += 1;
+      const val = this.parseMappingValue(entry.rest, mapIndent, lineNo);
+      setOwnProperty(obj, entry.key, val);
+    }
+  }
+
+  /**
+   * Parses the value side of a `key: rest` mapping entry.
+   * @param {string} rest
+   * @param {number} parentIndent
+   * @param {number} lineNo
+   * @returns {unknown}
+   */
+  parseMappingValue(rest, parentIndent, lineNo) {
+    const trimmed = rest.trimStart();
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      this.skipIgnoredLines();
+      if (this.index >= this.lines.length) {
+        throw new Error(`Missing value for mapping key (line ${lineNo}).`);
+      }
+      const nextLine = this.lines[this.index];
+      if (
+        this.isDocumentMarker(nextLine, '---') ||
+        this.isDocumentMarker(nextLine, '...')
+      ) {
+        throw new Error(`Missing value for mapping key (line ${lineNo}).`);
+      }
+      const nextIndent = this.countIndent(nextLine);
+      const nextContent = nextLine.slice(nextIndent);
+      if (this.controlPanel && nextIndent !== parentIndent + 2) {
+        throw new Error(`Expected two spaces per settings level (line ${this.index + 1}).`);
+      }
+      if (nextIndent === parentIndent && (nextContent === '-' || nextContent.startsWith('- '))) {
+        return this.parseSequence(nextIndent);
+      }
+      if (nextIndent <= parentIndent) {
+        throw new Error(`Missing value for mapping key (line ${lineNo}).`);
+      }
+      return this.parseNode(nextIndent);
+    }
+    if (this.isBlockScalarHeader(trimmed, lineNo)) {
+      if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
+      return this.parseBlockScalar(trimmed, parentIndent, lineNo);
+    }
+    return this.parseInlineValue(trimmed, lineNo);
+  }
+
+  /**
+   * Determines whether a trimmed line represents a mapping entry.
+   * @param {string} content
+   * @returns {boolean}
+   */
+  isMappingLine(content) {
+    if (content.startsWith('"')) {
+      const end = this.findDoubleQuotedEnd(content);
+      if (end < 0) {
+        return false;
+      }
+      let pos = end + 1;
+      while (pos < content.length && content[pos] === ' ') {
+        pos += 1;
+      }
+      return (
+        content[pos] === ':' &&
+        (pos + 1 === content.length || content[pos + 1] === ' ')
+      );
+    }
+    if (content.startsWith("'")) {
+      const end = this.findSingleQuotedEnd(content);
+      if (end < 0) {
+        return false;
+      }
+      let pos = end + 1;
+      while (pos < content.length && content[pos] === ' ') {
+        pos += 1;
+      }
+      return (
+        content[pos] === ':' &&
+        (pos + 1 === content.length || content[pos + 1] === ' ')
+      );
+    }
+    if (
+      content.startsWith('[') ||
+      content.startsWith('{') ||
+      content.startsWith('-')
+    ) {
+      return false;
+    }
+    for (let i = 0; i < content.length; i += 1) {
+      if (content[i] === '#' && i > 0 && content[i - 1] === ' ') {
+        return false;
+      }
+      if (content[i] === ':' && (i + 1 === content.length || content[i + 1] === ' ')) {
+        return i > 0;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Splits a mapping line into `{key, rest}` and enforces strict key rules.
+   * @param {string} content
+   * @param {number} lineNo
+   * @returns {{key: string, rest: string}}
+   */
+  splitMappingEntry(content, lineNo) {
+    if (this.controlPanel && !content.startsWith('"')) {
+      throw new Error(`Settings keys require double quotes (line ${lineNo}).`);
+    }
+    if (content.startsWith('?')) {
+      throw new Error(`Explicit complex YAML keys are not allowed (line ${lineNo}).`);
+    }
+    if (content.startsWith('&') || content.startsWith('*') || content.startsWith('!')) {
+      throw new Error(
+        `YAML anchors, aliases, and tags are not allowed (line ${lineNo}).`,
+      );
+    }
+
+    let key;
+    let colonPos;
+
+    if (content.startsWith('"')) {
+      const end = this.findDoubleQuotedEnd(content);
+      if (end < 0) {
+        throw new Error(`Unterminated double-quoted key (line ${lineNo}).`);
+      }
+      key = this.decodeDoubleQuoted(content.slice(1, end), lineNo);
+      colonPos = end + 1;
+      while (colonPos < content.length && content[colonPos] === ' ') {
+        colonPos += 1;
+      }
+      if (
+        content[colonPos] !== ':' ||
+        (colonPos + 1 < content.length && content[colonPos + 1] !== ' ')
+      ) {
+        throw new Error(`Expected ":" after mapping key (line ${lineNo}).`);
+      }
+    } else if (content.startsWith("'")) {
+      const end = this.findSingleQuotedEnd(content);
+      if (end < 0) {
+        throw new Error(`Unterminated single-quoted key (line ${lineNo}).`);
+      }
+      key = content.slice(1, end).replace(/''/g, "'");
+      colonPos = end + 1;
+      while (colonPos < content.length && content[colonPos] === ' ') {
+        colonPos += 1;
+      }
+      if (
+        content[colonPos] !== ':' ||
+        (colonPos + 1 < content.length && content[colonPos + 1] !== ' ')
+      ) {
+        throw new Error(`Expected ":" after mapping key (line ${lineNo}).`);
+      }
+    } else {
+      colonPos = -1;
+      for (let i = 0; i < content.length; i += 1) {
+        if (content[i] === '#' && i > 0 && content[i - 1] === ' ') {
+          break;
+        }
+        if (content[i] === ':' && (i + 1 === content.length || content[i + 1] === ' ')) {
+          colonPos = i;
+          break;
+        }
+      }
+      if (colonPos <= 0) {
+        throw new Error(`Invalid YAML mapping entry (line ${lineNo}).`);
+      }
+      key = content.slice(0, colonPos).trimEnd();
+      if (
+        key.length === 0 ||
+        /^[&*!%@`?,[\]{}]/.test(key)
+      ) {
+        throw new Error(`Disallowed YAML mapping key "${key}" (line ${lineNo}).`);
+      }
+    }
+
+    if (key === '<<') {
+      throw new Error(`YAML merge keys ("<<") are not allowed (line ${lineNo}).`);
+    }
+
+    const rest = content.slice(colonPos + 1);
+    return {key, rest};
+  }
+
+  /**
+   * Checks whether `raw` is a supported block scalar header (`>`, `>-`, `|`, `|-`).
+   * @param {string} raw
+   * @param {number} lineNo
+   * @returns {boolean}
+   */
+  isBlockScalarHeader(raw, lineNo) {
+    if (!raw.startsWith('>') && !raw.startsWith('|')) {
+      return false;
+    }
+    if (/^[>|]-?(?: +(?:#.*)?)?$/.test(raw)) {
+      return true;
+    }
+    throw new Error(
+      `Unsupported YAML block scalar header "${raw}" (line ${lineNo}).`,
+    );
+  }
+
+  /**
+   * Parses a YAML 1.2 block scalar (`>`, `>-`, `|`, `|-`).
+   * @param {string} header
+   * @param {number} parentIndent
+   * @param {number} headerLineNo
+   * @returns {string}
+   */
+  parseBlockScalar(header, parentIndent, headerLineNo) {
+    const folded = header.startsWith('>');
+    const strip = header.startsWith('>-') || header.startsWith('|-');
+    const rawBlockLines = [];
+    let maxLeadingBlankSpaces = 0;
+    let blockIndent = -1;
+
+    while (this.index < this.lines.length) {
+      const line = this.lines[this.index];
+      const indent = this.countIndent(line);
+      const isBlank = indent === line.length;
+
+      if (isBlank) {
+        if (blockIndent === -1) {
+          if (line.length > maxLeadingBlankSpaces) {
+            maxLeadingBlankSpaces = line.length;
+          }
+          rawBlockLines.push('');
+        } else if (line.length > blockIndent) {
+          rawBlockLines.push(line.slice(blockIndent));
+        } else {
+          rawBlockLines.push('');
+        }
+        this.index += 1;
+        continue;
+      }
+
+      if (blockIndent === -1) {
+        if (indent <= parentIndent) {
+          break;
+        }
+        blockIndent = indent;
+        if (maxLeadingBlankSpaces > blockIndent) {
+          throw new Error(
+            `Leading blank line exceeds block scalar indentation (line ${headerLineNo}).`,
+          );
+        }
+      } else if (indent < blockIndent) {
+        break;
+      }
+
+      rawBlockLines.push(line.slice(blockIndent));
+      this.index += 1;
+    }
+
+    let lastNonEmpty = rawBlockLines.length - 1;
+    while (lastNonEmpty >= 0 && rawBlockLines[lastNonEmpty] === '') {
+      lastNonEmpty -= 1;
+    }
+    if (lastNonEmpty < 0) {
+      return '';
+    }
+
+    const contentLines = rawBlockLines.slice(0, lastNonEmpty + 1);
+    let body;
+    if (!folded) {
+      body = contentLines.join('\n');
+    } else {
+      body = this.foldBlockLines(contentLines);
+    }
+    return strip ? body : `${body}\n`;
+  }
+
+  /**
+   * Applies YAML 1.2 folded scalar line-break rules to block content lines.
+   * @param {string[]} lines
+   * @returns {string}
+   */
+  foldBlockLines(lines) {
+    let out = '';
+    let i = 0;
+    let prevWasMoreIndented = false;
+
+    while (i < lines.length) {
+      let emptyCount = 0;
+      while (i < lines.length && lines[i] === '') {
+        emptyCount += 1;
+        i += 1;
+      }
+      if (i >= lines.length) {
+        break;
+      }
+      const line = lines[i];
+      const isMoreIndented = line.startsWith(' ');
+
+      if (out.length === 0) {
+        if (emptyCount > 0) {
+          out += '\n'.repeat(emptyCount);
+        }
+        out += line;
+      } else if (emptyCount > 0) {
+        if (prevWasMoreIndented || isMoreIndented) {
+          out += '\n'.repeat(emptyCount + 1) + line;
+        } else {
+          out += '\n'.repeat(emptyCount) + line;
+        }
+      } else if (prevWasMoreIndented || isMoreIndented) {
+        out += `\n${line}`;
+      } else {
+        out += ` ${line}`;
+      }
+
+      prevWasMoreIndented = isMoreIndented;
+      i += 1;
+    }
+    return out;
+  }
+
+  /**
+   * Parses an inline scalar or simple single-line flow collection.
+   * @param {string} raw
+   * @param {number} lineNo
+   * @returns {unknown}
+   */
+  parseInlineValue(raw, lineNo) {
+    if (raw.startsWith('&')) {
+      throw new Error(`YAML anchors are not allowed (line ${lineNo}).`);
+    }
+    if (raw.startsWith('*')) {
+      throw new Error(`YAML aliases are not allowed (line ${lineNo}).`);
+    }
+    if (raw.startsWith('!')) {
+      throw new Error(`YAML tags are not allowed (line ${lineNo}).`);
+    }
+
+    if (raw.startsWith('"')) {
+      const end = this.findDoubleQuotedEnd(raw);
+      if (end < 0) {
+        throw new Error(`Unterminated double-quoted scalar (line ${lineNo}).`);
+      }
+      const trailing = raw.slice(end + 1);
+      if (trailing !== '' && !/^ +(?:#.*)?$/.test(trailing)) {
+        throw new Error(`Unexpected text after double-quoted scalar (line ${lineNo}).`);
+      }
+      return this.decodeDoubleQuoted(raw.slice(1, end), lineNo);
+    }
+
+    if (this.controlPanel && raw.startsWith("'")) {
+      throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
+    }
+    if (raw.startsWith("'")) {
+      const end = this.findSingleQuotedEnd(raw);
+      if (end < 0) {
+        throw new Error(`Unterminated single-quoted scalar (line ${lineNo}).`);
+      }
+      const trailing = raw.slice(end + 1);
+      if (trailing !== '' && !/^ +(?:#.*)?$/.test(trailing)) {
+        throw new Error(`Unexpected text after single-quoted scalar (line ${lineNo}).`);
+      }
+      return raw.slice(1, end).replace(/''/g, "'");
+    }
+
+    const stripped = this.stripInlineComment(raw).trimEnd();
+    if (stripped === '[]') {
+      return [];
+    }
+    if (stripped === '{}') {
+      return {};
+    }
+    if (stripped.startsWith('[')) {
+      return this.parseFlowSequence(stripped, lineNo);
+    }
+    if (stripped.startsWith('{')) {
+      return this.parseFlowMapping(stripped, lineNo);
+    }
+    return this.parsePlainScalar(stripped, lineNo);
+  }
+
+  /**
+   * Parses a single-line flow sequence such as `["a", "b"]`.
+   * @param {string} raw
+   * @param {number} lineNo
+   * @returns {unknown[]}
+   */
+  parseFlowSequence(raw, lineNo) {
+    if (!raw.endsWith(']')) {
+      throw new Error(`Unterminated flow sequence (line ${lineNo}).`);
+    }
+    const inner = raw.slice(1, -1).trim();
+    if (inner === '') {
+      return [];
+    }
+    const parts = this.splitFlowTopLevel(inner, lineNo);
+    return parts.map((part) => {
+      const trimmed = part.trim();
+      if (trimmed === '') {
+        throw new Error(`Empty element in flow sequence (line ${lineNo}).`);
+      }
+      return this.parseInlineValue(trimmed, lineNo);
+    });
+  }
+
+  /**
+   * Parses a single-line flow mapping such as `{"a": 1}`.
+   * @param {string} raw
+   * @param {number} lineNo
+   * @returns {Record<string, unknown>}
+   */
+  parseFlowMapping(raw, lineNo) {
+    if (!raw.endsWith('}')) {
+      throw new Error(`Unterminated flow mapping (line ${lineNo}).`);
+    }
+    const inner = raw.slice(1, -1).trim();
+    if (inner === '') {
+      return {};
+    }
+    const obj = {};
+    const seen = new Set();
+    const parts = this.splitFlowTopLevel(inner, lineNo);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed === '') {
+        throw new Error(`Empty entry in flow mapping (line ${lineNo}).`);
+      }
+      const entry = this.splitMappingEntry(trimmed, lineNo);
+      if (seen.has(entry.key)) {
+        throw new Error(`Duplicate YAML key "${entry.key}" (line ${lineNo}).`);
+      }
+      seen.add(entry.key);
+      const valText = entry.rest.trim();
+      if (valText === '') {
+        throw new Error(`Missing value in flow mapping (line ${lineNo}).`);
+      }
+      setOwnProperty(obj, entry.key, this.parseInlineValue(valText, lineNo));
+    }
+    return obj;
+  }
+
+  /**
+   * Splits comma-delimited flow collection elements outside quotes/brackets.
+   * @param {string} text
+   * @param {number} lineNo
+   * @returns {string[]}
+   */
+  splitFlowTopLevel(text, lineNo) {
+    const parts = [];
+    let start = 0;
+    let depth = 0;
+    let inDouble = false;
+    let inSingle = false;
+
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inDouble) {
+        if (ch === '\\') {
+          i += 1;
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+      } else if (inSingle) {
+        if (ch === "'") {
+          if (text[i + 1] === "'") {
+            i += 1;
+          } else {
+            inSingle = false;
+          }
+        }
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '[' || ch === '{') {
+        depth += 1;
+      } else if (ch === ']' || ch === '}') {
+        depth -= 1;
+        if (depth < 0) {
+          throw new Error(`Unmatched closing bracket in flow collection (line ${lineNo}).`);
+        }
+      } else if (ch === ',' && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+
+    if (inDouble || inSingle || depth !== 0) {
+      throw new Error(`Unterminated flow collection (line ${lineNo}).`);
+    }
+    parts.push(text.slice(start));
+    return parts;
+  }
+
+  /**
+   * Parses an unquoted YAML 1.2 JSON-compatible scalar.
+   * @param {string} raw
+   * @param {number} lineNo
+   * @returns {string | number | boolean | null}
+   */
+  parsePlainScalar(raw, lineNo) {
+    if (raw === '') {
+      throw new Error(`Empty scalar value is not allowed (line ${lineNo}).`);
+    }
+    if (/^[&*!%@`?,[\]{}]/.test(raw)) {
+      throw new Error(`Disallowed YAML indicator in scalar "${raw}" (line ${lineNo}).`);
+    }
+    if (raw === 'null') {
+      return null;
+    }
+    if (raw === 'true') {
+      return true;
+    }
+    if (raw === 'false') {
+      return false;
+    }
+    if (
+      raw === '~' ||
+      raw === 'Null' ||
+      raw === 'NULL' ||
+      raw === 'True' ||
+      raw === 'TRUE' ||
+      raw === 'False' ||
+      raw === 'FALSE' ||
+      raw === '.inf' ||
+      raw === '+.inf' ||
+      raw === '-.inf' ||
+      raw === '.nan'
+    ) {
+      throw new Error(
+        `Non-JSON YAML scalar "${raw}" must be quoted or use lowercase JSON literals (line ${lineNo}).`,
+      );
+    }
+    if (JSON_NUMBER_RE.test(raw)) {
+      const num = Number(raw);
+      if (!Number.isFinite(num)) {
+        throw new Error(`Non-finite numeric scalar "${raw}" (line ${lineNo}).`);
+      }
+      return num;
+    }
+    if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
+    return raw;
+  }
+
+  /**
+   * Strips an inline comment starting with ` #` outside quoted strings.
+   * @param {string} raw
+   * @returns {string}
+   */
+  stripInlineComment(raw) {
+    let inDouble = false;
+    let inSingle = false;
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (inDouble) {
+        if (ch === '\\') {
+          i += 1;
+        } else if (ch === '"') {
+          inDouble = false;
+        }
+      } else if (inSingle) {
+        if (ch === "'") {
+          if (raw[i + 1] === "'") {
+            i += 1;
+          } else {
+            inSingle = false;
+          }
+        }
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '#' && (i === 0 || raw[i - 1] === ' ')) {
+        return raw.slice(0, i);
+      }
+    }
+    return raw;
+  }
+
+  /**
+   * Finds closing quote index for a double-quoted string starting at index 0.
+   * @param {string} raw
+   * @returns {number}
+   */
+  findDoubleQuotedEnd(raw) {
+    for (let i = 1; i < raw.length; i += 1) {
+      if (raw[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (raw[i] === '"') {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Finds closing quote index for a single-quoted string starting at index 0.
+   * @param {string} raw
+   * @returns {number}
+   */
+  findSingleQuotedEnd(raw) {
+    for (let i = 1; i < raw.length; i += 1) {
+      if (raw[i] === "'") {
+        if (raw[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Decodes YAML 1.2 / JSON escape sequences inside a double-quoted scalar.
+   * @param {string} content
+   * @param {number} lineNo
+   * @returns {string}
+   */
+  decodeDoubleQuoted(content, lineNo) {
+    let out = '';
+    for (let i = 0; i < content.length; i += 1) {
+      const ch = content[i];
+      if (ch !== '\\') {
+        out += ch;
+        continue;
+      }
+      i += 1;
+      if (i >= content.length) {
+        throw new Error(`Incomplete escape sequence (line ${lineNo}).`);
+      }
+      const esc = content[i];
+      switch (esc) {
+        case '"':
+          out += '"';
+          break;
+        case '\\':
+          out += '\\';
+          break;
+        case '/':
+          out += '/';
+          break;
+        case '0':
+          out += '\0';
+          break;
+        case 'a':
+          out += '\x07';
+          break;
+        case 'b':
+          out += '\b';
+          break;
+        case 't':
+          out += '\t';
+          break;
+        case 'n':
+          out += '\n';
+          break;
+        case 'v':
+          out += '\v';
+          break;
+        case 'f':
+          out += '\f';
+          break;
+        case 'r':
+          out += '\r';
+          break;
+        case 'e':
+          out += '\x1b';
+          break;
+        case ' ':
+          out += ' ';
+          break;
+        case 'x': {
+          const hex = content.slice(i + 1, i + 3);
+          if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+            throw new Error(`Invalid \\x escape sequence (line ${lineNo}).`);
+          }
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 2;
+          break;
+        }
+        case 'u': {
+          const hex = content.slice(i + 1, i + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            throw new Error(`Invalid \\u escape sequence (line ${lineNo}).`);
+          }
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+          break;
+        }
+        case 'U': {
+          const hex = content.slice(i + 1, i + 9);
+          if (!/^[0-9a-fA-F]{8}$/.test(hex)) {
+            throw new Error(`Invalid \\U escape sequence (line ${lineNo}).`);
+          }
+          const cp = parseInt(hex, 16);
+          if (cp > 0x10ffff) {
+            throw new Error(`Unicode code point out of range (line ${lineNo}).`);
+          }
+          out += String.fromCodePoint(cp);
+          i += 8;
+          break;
+        }
+        default:
+          throw new Error(`Unsupported escape sequence "\\${esc}" (line ${lineNo}).`);
+      }
+    }
+    return out;
+  }
+}
+
+/**
+ * Loads, validates, merges, and queries the Layer-1 Control Panel and optional
+ * sparse workspace overrides under Option C boundaries.
+ */
+export class ControlPanel {
+  /**
+   * @param {{configDir?: string, workspaceDir?: string | null}} [options]
+   */
+  constructor(options = {}) {
+    this.configDir = path.resolve(options.configDir || DEFAULT_CONFIG_DIR);
+    this.workspaceDir =
+      options.workspaceDir !== undefined && options.workspaceDir !== null
+        ? path.resolve(options.workspaceDir)
+        : null;
+  }
+
+  /**
+   * Loads and validates the base Control Panel plus optional workspace override.
+   * @returns {{
+   *   settings: Record<string, unknown>,
+   *   authorityRole: string,
+   *   configDir: string,
+   *   docCreatorRoot: string,
+   *   workspaceRoot: string | null,
+   *   overridePath: string | null,
+   *   overrideDocCreatorRoot: string | null,
+   *   sources: Map<string, 'base' | 'workspace'>,
+   * }}
+   */
+  load() {
+    const resolvedConfigDir = assertRealDirectory(this.configDir, 'Config directory');
+    assertNoSymlinkFromCommonAncestor(path.parse(resolvedConfigDir).root, resolvedConfigDir, 'Control Panel');
+    const baseFile = assertContainedNoSymlink(
+      resolvedConfigDir,
+      path.join(resolvedConfigDir, 'settings.yaml'),
+      'Control Panel settings.yaml',
+    );
+    assertRealFile(baseFile, 'Control Panel settings.yaml');
+
+    const baseData = this.readAndParseYamlFile(baseFile, 'Control Panel settings.yaml');
+    const baseViolations = ControlPanel.validateMapping(baseData, false, '');
+    if (baseViolations.length > 0) {
+      throw new CliError(
+        1,
+        `Control Panel schema validation failed (${baseFile}):`,
+        baseViolations,
+      );
+    }
+
+    const merged = structuredClone(baseData);
+    const sources = new Map();
+    this.recordLeafSources(merged, '', 'base', sources);
+
+    let resolvedWorkspace = null;
+    let overridePath = null;
+    let overrideDocCreatorRoot = null;
+
+    if (this.workspaceDir !== null) {
+      resolvedWorkspace = assertRealDirectory(this.workspaceDir, 'Workspace directory');
+      assertNoSymlinkFromCommonAncestor(path.parse(resolvedWorkspace).root, resolvedWorkspace, 'Workspace');
+      overridePath = this.locateWorkspaceOverride(resolvedWorkspace);
+      if (overridePath !== null && fs.realpathSync(overridePath) === fs.realpathSync(baseFile)) {
+        overridePath = null;
+      }
+      if (overridePath !== null) {
+        overrideDocCreatorRoot = path.join(resolvedWorkspace, '.agents', 'doc-creator');
+        const overrideData = this.readAndParseYamlFile(
+          overridePath,
+          'Workspace override settings.yaml',
+        );
+        const overrideViolations = ControlPanel.validateMapping(overrideData, true, '');
+        if (overrideViolations.length > 0) {
+          throw new CliError(
+            1,
+            `Workspace override validation failed (${overridePath}):`,
+            overrideViolations,
+          );
+        }
+        this.mergeSparseOverride(merged, overrideData, '', sources);
+      }
+    }
+
+    const finalViolations = ControlPanel.validateMapping(merged, false, '');
+    if (finalViolations.length > 0) {
+      throw new CliError(
+        1,
+        'Resolved Control Panel schema validation failed:',
+        finalViolations,
+      );
+    }
+
+    return {
+      settings: merged,
+      authorityRole: baseData.maintainer.role,
+      configDir: resolvedConfigDir,
+      docCreatorRoot: path.dirname(resolvedConfigDir),
+      workspaceRoot: resolvedWorkspace,
+      overridePath,
+      overrideDocCreatorRoot,
+      sources,
+    };
+  }
+
+  /** Resolves the optional validator policy against its owning settings layer. */
+  static markdownlintPolicy(loaded) {
+    const policy = loaded.settings.validators.markdownlint_config;
+    if (policy === null) return null;
+    const owner = loaded.sources.get('validators.markdownlint_config') === 'workspace'
+      ? loaded.overrideDocCreatorRoot : loaded.docCreatorRoot;
+    const resolved = path.resolve(owner, policy);
+    assertNoSymlinkFromCommonAncestor(path.parse(resolved).root, resolved, 'Markdownlint config');
+    return resolved;
+  }
+
+  /**
+   * Resolves a dot-delimited setting path from validated settings.
+   * @param {Record<string, unknown>} settings
+   * @param {string} dotPath
+   * @returns {unknown}
+   */
+  static getValue(settings, dotPath) {
+    if (!DOT_PATH_RE.test(dotPath)) {
+      throw new CliError(2, `Invalid setting path syntax: "${dotPath}"`);
+    }
+    const parts = dotPath.split('.');
+    let current = settings;
+    for (const part of parts) {
+      if (!isPlainObject(current) || !Object.hasOwn(current, part)) {
+        throw new CliError(1, `Setting not found: ${dotPath}`);
+      }
+      current = current[part];
+    }
+    return current;
+  }
+
+  /**
+   * Validates either a full Control Panel mapping or a sparse override mapping
+   * against the strict Option C Layer-1 schema.
+   * @param {unknown} data
+   * @param {boolean} sparse
+   * @param {string} prefix
+   * @param {Record<string, unknown>} [schema]
+   * @returns {string[]}
+   */
+  static validateMapping(data, sparse, prefix, schema = LAYER1_SCHEMA) {
+    const violations = [];
+    if (!isPlainObject(data)) {
+      violations.push(
+        `${prefix || '<root>'} must be a YAML mapping object.`,
+      );
+      return violations;
+    }
+
+    const keys = Object.keys(data);
+    if (keys.some((key, i) => i > 0 && key <= keys[i - 1])) {
+      violations.push(`Settings keys in ${prefix || '<root>'} must be in lexical order.`);
+    }
+    for (const key of keys) {
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      if (!Object.hasOwn(schema, key)) {
+        violations.push(`Unknown key not permitted in Layer-1 Control Panel: ${fullKey}`);
+        continue;
+      }
+      const rule = schema[key];
+      const val = data[key];
+      if (typeof rule === 'string') {
+        const err = ControlPanel.validateLeafValue(fullKey, val, rule);
+        if (err !== null) {
+          violations.push(err);
+        }
+      } else {
+        violations.push(
+          ...ControlPanel.validateMapping(val, sparse, fullKey, rule),
+        );
+      }
+    }
+
+    if (!sparse) {
+      for (const reqKey of Object.keys(schema)) {
+        if (!Object.hasOwn(data, reqKey)) {
+          const fullKey = prefix ? `${prefix}.${reqKey}` : reqKey;
+          violations.push(`Missing required key: ${fullKey}`);
+        }
+      }
+    }
+    return violations;
+  }
+
+  /**
+   * Validates one schema leaf value.
+   * @param {string} keyPath
+   * @param {unknown} value
+   * @param {string} rule
+   * @returns {string | null}
+   */
+  static validateLeafValue(keyPath, value, rule) {
+    if (typeof value === 'string' && (HOME_PATH_RE.test(value) || /\/(?:home|root)\//.test(value))) {
+      return `${keyPath} contains a prohibited home path.`;
+    }
+    switch (rule) {
+      case 'string':
+        if (typeof value !== 'string' || value.trim().length === 0) {
+          return `${keyPath} must be a non-empty string.`;
+        }
+        return null;
+      case 'nullable_string':
+        if (value === null) {
+          return null;
+        }
+        if (typeof value !== 'string' || value.trim().length === 0) {
+          return `${keyPath} must be null or a non-empty string.`;
+        }
+        return null;
+      case 'positive_int':
+        if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+          return `${keyPath} must be a positive integer.`;
+        }
+        return null;
+      case 'octal_mode':
+        if (typeof value !== 'string' || !OCTAL_MODE_RE.test(value)) {
+          return `${keyPath} must be 0600 or 0640.`;
+        }
+        return null;
+      default:
+        return `${keyPath} has unrecognized schema rule "${rule}".`;
+    }
+  }
+
+  /**
+   * Locates `<workspace>/.agents/doc-creator/config/settings.yaml` without
+   * following symlinks; returns `null` when absent.
+   * @param {string} workspaceRoot
+   * @returns {string | null}
+   */
+  locateWorkspaceOverride(workspaceRoot) {
+    const segments = ['.agents', 'doc-creator', 'config', 'settings.yaml'];
+    let cur = workspaceRoot;
+    for (let i = 0; i < segments.length; i += 1) {
+      cur = path.join(cur, segments[i]);
+      const st = lstatOrNull(cur);
+      if (st === null) {
+        return null;
+      }
+      if (st.isSymbolicLink()) {
+        throw new CliError(2, `Workspace override traverses a symlink at ${cur}`);
+      }
+      const isLast = i === segments.length - 1;
+      if (isLast && !st.isFile()) {
+        throw new CliError(2, `Workspace override must be a regular file: ${cur}`);
+      }
+      if (!isLast && !st.isDirectory()) {
+        throw new CliError(2, `Workspace override parent must be a directory: ${cur}`);
+      }
+    }
+    return cur;
+  }
+
+  /**
+   * Reads a regular YAML file enforcing size and UTF-8 bounds and parses it.
+   * @param {string} filePath
+   * @param {string} label
+   * @returns {unknown}
+   */
+  readAndParseYamlFile(filePath, label) {
+    if ((fs.lstatSync(path.dirname(filePath)).mode & 0o7777) !== 0o700 ||
+        (fs.lstatSync(filePath).mode & 0o7777) !== 0o600) {
+      throw new CliError(2, `${label} requires directory mode 0700 and file mode 0600.`);
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read ${label} (${filePath}): ${reason}`);
+    }
+    if (buf.length === 0) {
+      throw new CliError(1, `${label} is empty: ${filePath}`);
+    }
+    if (buf.length > MAX_FILE_BYTES) {
+      throw new CliError(1, `${label} exceeds ${MAX_FILE_BYTES} bytes: ${filePath}`);
+    }
+    let text;
+    try {
+      text = UTF8_DECODER.decode(buf);
+    } catch {
+      throw new CliError(1, `${label} is not valid UTF-8: ${filePath}`);
+    }
+    try {
+      if (buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) throw new Error('Unexpected BOM.');
+      if (HOME_PATH_RE.test(text) || /\/(?:home|root)\//.test(text)) throw new Error('Home paths are prohibited.');
+      return StrictYamlParser.parse(text, {controlPanel: true});
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(1, `${label} YAML parse error (${filePath}): ${reason}`);
+    }
+  }
+
+  /**
+   * Records owning source (`base` or `workspace`) for every leaf key.
+   * @param {Record<string, unknown>} obj
+   * @param {string} prefix
+   * @param {'base' | 'workspace'} source
+   * @param {Map<string, 'base' | 'workspace'>} sources
+   */
+  recordLeafSources(obj, prefix, source, sources) {
+    for (const key of Object.keys(obj)) {
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      const val = obj[key];
+      if (isPlainObject(val)) {
+        this.recordLeafSources(val, fullKey, source, sources);
+      } else {
+        sources.set(fullKey, source);
+      }
+    }
+  }
+
+  /**
+   * Recursively merges validated sparse override keys into target settings.
+   * @param {Record<string, unknown>} target
+   * @param {Record<string, unknown>} override
+   * @param {string} prefix
+   * @param {Map<string, 'base' | 'workspace'>} sources
+   */
+  mergeSparseOverride(target, override, prefix, sources) {
+    for (const key of Object.keys(override)) {
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      const val = override[key];
+      if (isPlainObject(val) && isPlainObject(target[key])) {
+        this.mergeSparseOverride(target[key], val, fullKey, sources);
+      } else {
+        setOwnProperty(target, key, val);
+        sources.set(fullKey, 'workspace');
+      }
+    }
+  }
+}
+
+/**
+ * Resolves configured `specifications.{root,adapter,catalog}` targets safely
+ * with fail-closed containment and symlink rejection.
+ */
+export class SpecResolver {
+  /**
+   * Resolves and verifies `{root, adapter, catalog}` from a loaded ControlPanel.
+   * @param {ReturnType<ControlPanel['load']>} loadedConfig
+   * @returns {{root: string, adapter: string, catalog: string}}
+   */
+  static resolve(loadedConfig) {
+    const specs = loadedConfig.settings.specifications;
+    const rootOwner =
+      loadedConfig.sources.get('specifications.root') === 'workspace' &&
+      loadedConfig.overrideDocCreatorRoot !== null
+        ? loadedConfig.overrideDocCreatorRoot
+        : loadedConfig.docCreatorRoot;
+    const adapterOwner =
+      loadedConfig.sources.get('specifications.adapter') === 'workspace' &&
+      loadedConfig.overrideDocCreatorRoot !== null
+        ? loadedConfig.overrideDocCreatorRoot
+        : loadedConfig.docCreatorRoot;
+
+    const rootRaw = specs.root;
+    let resolvedRoot;
+    if (path.isAbsolute(rootRaw)) {
+      resolvedRoot = path.resolve(rootRaw);
+      const parentSt = lstatOrNull(path.dirname(resolvedRoot));
+      if (parentSt !== null && parentSt.isSymbolicLink()) {
+        throw new CliError(
+          2,
+          `specifications.root parent must not be a symlink: ${path.dirname(resolvedRoot)}`,
+        );
+      }
+      assertRealDirectory(resolvedRoot, 'specifications.root');
+    } else {
+      resolvedRoot = path.resolve(rootOwner, rootRaw);
+      assertNoSymlinkFromCommonAncestor(rootOwner, resolvedRoot, 'specifications.root');
+      assertRealDirectory(resolvedRoot, 'specifications.root');
+    }
+
+    const adapterRaw = specs.adapter;
+    let resolvedAdapter;
+    if (path.isAbsolute(adapterRaw)) {
+      resolvedAdapter = path.resolve(adapterRaw);
+      const parentSt = lstatOrNull(path.dirname(resolvedAdapter));
+      if (parentSt !== null && parentSt.isSymbolicLink()) {
+        throw new CliError(
+          2,
+          `specifications.adapter parent must not be a symlink: ${path.dirname(resolvedAdapter)}`,
+        );
+      }
+      assertRealFile(resolvedAdapter, 'specifications.adapter');
+    } else {
+      resolvedAdapter = path.resolve(adapterOwner, adapterRaw);
+      assertContainedNoSymlink(
+        adapterOwner,
+        resolvedAdapter,
+        'specifications.adapter',
+      );
+      assertRealFile(resolvedAdapter, 'specifications.adapter');
+    }
+
+    const catalogRaw = specs.catalog;
+    if (path.isAbsolute(catalogRaw)) {
+      throw new CliError(
+        2,
+        `specifications.catalog must be relative to specifications.root: ${catalogRaw}`,
+      );
+    }
+    const resolvedCatalog = path.resolve(resolvedRoot, catalogRaw);
+    assertContainedNoSymlink(resolvedRoot, resolvedCatalog, 'specifications.catalog');
+    assertRealFile(resolvedCatalog, 'specifications.catalog');
+
+    return {
+      root: resolvedRoot,
+      adapter: resolvedAdapter,
+      catalog: resolvedCatalog,
+    };
+  }
+}
+
+/**
+ * Option 2A Markdown validator: native zero-dependency structural, encoding,
+ * Semantic-Discovery frontmatter, purity, fence, template, and relative-link
+ * checks plus an optional fail-closed `markdownlint-cli2` hook.
+ */
+export class DocumentValidator {
+  /**
+   * @param {{execPath?: string, envPath?: string, timeoutMs?: number}} [options]
+   */
+  constructor(options = {}) {
+    this.execPath = options.execPath || process.execPath;
+    this.envPath =
+      options.envPath !== undefined ? options.envPath : process.env.PATH || '';
+    this.timeoutMs = options.timeoutMs || DEFAULT_MARKDOWNLINT_TIMEOUT_MS;
+  }
+
+  /**
+   * Validates one Markdown document natively and returns extracted metadata
+   * plus any collected validation violations.
+   * @param {string} filePath
+   * @param {{rootDir?: string | null, catalogMode?: boolean}} [options]
+   * @returns {{
+   *   filePath: string,
+   *   text: string | null,
+   *   frontmatter: Record<string, unknown> | null,
+   *   summary: string | null,
+   *   violations: string[],
+   * }}
+   */
+  validateNativeFile(filePath, options = {}) {
+    const resolvedFile = assertRealFile(filePath, 'Document file');
+    let resolvedRoot = null;
+    if (options.rootDir !== undefined && options.rootDir !== null) {
+      resolvedRoot = assertRealDirectory(options.rootDir, 'Root directory');
+      assertContainedNoSymlink(resolvedRoot, resolvedFile, 'Document file');
+    }
+
+    const violations = [];
+    const baseName = path.basename(resolvedFile);
+    if (options.catalogMode) {
+      if (!DOC_BASENAME_RE.test(baseName)) {
+        violations.push(
+          `Basename "${baseName}" must match ^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,3}\\.md$.`,
+        );
+      }
+    } else if (
+      !DOC_BASENAME_RE.test(baseName) &&
+      !NATIVE_SURFACE_BASENAMES.has(baseName)
+    ) {
+      violations.push(
+        `Basename "${baseName}" must match kebab-case 3-4 segment .md grammar or an allowed native surface filename.`,
+      );
+    }
+
+    let buf;
+    try {
+      buf = fs.readFileSync(resolvedFile);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read document (${resolvedFile}): ${reason}`);
+    }
+
+    if (buf.length === 0) {
+      violations.push('Document file is empty.');
+      return {
+        filePath: resolvedFile,
+        text: null,
+        frontmatter: null,
+        summary: null,
+        violations,
+      };
+    }
+    if (buf.length > MAX_FILE_BYTES) {
+      violations.push(
+        `Document file exceeds maximum size of ${MAX_FILE_BYTES} bytes (${buf.length} bytes).`,
+      );
+      return {
+        filePath: resolvedFile,
+        text: null,
+        frontmatter: null,
+        summary: null,
+        violations,
+      };
+    }
+
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      violations.push('UTF-8 BOM is prohibited.');
+    }
+    if (buf.includes(0x00)) {
+      violations.push('NUL bytes are prohibited.');
+    }
+
+    let text;
+    try {
+      text = UTF8_DECODER.decode(buf);
+    } catch {
+      violations.push('File is not valid UTF-8.');
+      return {
+        filePath: resolvedFile,
+        text: null,
+        frontmatter: null,
+        summary: null,
+        violations,
+      };
+    }
+
+    if (text.includes('\t')) violations.push('Literal tabs are prohibited.');
+    if (text.includes('\r')) {
+      violations.push('CR line endings are prohibited; use LF only.');
+    }
+    if (!text.endsWith('\n')) {
+      violations.push('Document must end with a single trailing LF.');
+    } else if (text.endsWith('\n\n')) {
+      violations.push('Document must end with exactly one trailing LF (no trailing blank lines).');
+    }
+
+    const lines = text.replace(/\r/g, '').split('\n');
+    if (text.endsWith('\n')) {
+      lines.pop();
+    }
+
+    const fmResult = this.parseAndValidateFrontmatter(lines, violations);
+    const bodyStartIndex = fmResult.bodyStartIndex;
+    this.validateBody(
+      lines,
+      bodyStartIndex,
+      fmResult.frontmatter,
+      resolvedFile,
+      resolvedRoot,
+      violations,
+    );
+
+    return {
+      filePath: resolvedFile,
+      text,
+      frontmatter: fmResult.frontmatter,
+      summary: fmResult.summary,
+      violations,
+    };
+  }
+
+  /**
+   * Validates a list of files using native checks and optional `markdownlint-cli2`.
+   * @param {string[]} filePaths
+   * @param {{rootDir?: string | null, markdownlintConfigPath?: string | null}} [options]
+   * @returns {{
+   *   results: Array<{filePath: string, violations: string[]}>,
+   *   markdownlintStatus: string,
+   *   hasViolations: boolean,
+   * }}
+   */
+  validateBatch(filePaths, options = {}) {
+    let resolvedPolicy = null;
+    let linterBin = null;
+    if (
+      options.markdownlintConfigPath !== undefined &&
+      options.markdownlintConfigPath !== null
+    ) {
+      resolvedPolicy = this.verifyMarkdownlintPolicy(options.markdownlintConfigPath);
+      linterBin = this.locateMarkdownlintBinary();
+    }
+
+    const results = [];
+    let hasViolations = false;
+    let lintFailed = false;
+
+    for (const filePath of filePaths) {
+      const native = this.validateNativeFile(filePath, {
+        rootDir: options.rootDir ?? null,
+      });
+      const violations = [...native.violations];
+
+      if (resolvedPolicy !== null && linterBin !== null && native.text !== null) {
+        const lintViolations = this.runMarkdownlint(
+          linterBin,
+          resolvedPolicy,
+          native.text,
+          native.filePath,
+        );
+        if (lintViolations.length > 0) {
+          lintFailed = true;
+          violations.push(...lintViolations);
+        }
+      }
+
+      if (violations.length > 0) {
+        hasViolations = true;
+      }
+      results.push({filePath: native.filePath, violations});
+    }
+
+    let markdownlintStatus = 'not-run (unconfigured)';
+    if (resolvedPolicy !== null) {
+      markdownlintStatus = lintFailed ? 'fail' : 'pass';
+    }
+
+    return {results, markdownlintStatus, hasViolations};
+  }
+
+  /**
+   * Verifies the optional markdownlint policy file exists, is non-symlink,
+   * regular, and readable.
+   * @param {string} policyPath
+   * @returns {string}
+   */
+  verifyMarkdownlintPolicy(policyPath) {
+    const resolved = path.resolve(policyPath);
+    const parentSt = lstatOrNull(path.dirname(resolved));
+    if (parentSt !== null && parentSt.isSymbolicLink()) {
+      throw new CliError(
+        2,
+        `Markdownlint config parent must not be a symlink: ${path.dirname(resolved)}`,
+      );
+    }
+    assertRealFile(resolved, 'Markdownlint config');
+    try {
+      fs.accessSync(resolved, fs.constants.R_OK);
+    } catch {
+      throw new CliError(2, `Markdownlint config is not readable: ${resolved}`);
+    }
+    return resolved;
+  }
+
+  /**
+   * Locates `markdownlint-cli2` beside `process.execPath` or on `PATH`.
+   * @returns {string}
+   */
+  locateMarkdownlintBinary() {
+    const candidates = [path.join(path.dirname(this.execPath), 'markdownlint-cli2')];
+    for (const dir of this.envPath.split(path.delimiter)) {
+      if (dir.length > 0) {
+        candidates.push(path.join(dir, 'markdownlint-cli2'));
+      }
+    }
+    for (const candidate of candidates) {
+      try {
+        const st = fs.statSync(candidate);
+        if (st.isFile()) {
+          fs.accessSync(candidate, fs.constants.X_OK);
+          return candidate;
+        }
+      } catch {
+        continue;
+      }
+    }
+    throw new CliError(
+      2,
+      'Configured optional validator markdownlint-cli2 was not found beside Node.js or on PATH.',
+    );
+  }
+
+  /**
+   * Executes `markdownlint-cli2 --config <policy> --no-globs -` over stdin.
+   * Fails closed with exit `2` on spawn/timeout/runtime/config errors; returns
+   * lint diagnostic messages on exit `1`.
+   * @param {string} binPath
+   * @param {string} policyPath
+   * @param {string} content
+   * @param {string} displayPath
+   * @returns {string[]}
+   */
+  runMarkdownlint(binPath, policyPath, content, displayPath) {
+    const proc = spawnSync(
+      binPath,
+      ['--config', policyPath, '--no-globs', '-'],
+      {
+        input: content,
+        encoding: 'utf8',
+        timeout: this.timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        shell: false,
+        windowsHide: true,
+      },
+    );
+
+    if (proc.error) {
+      throw new CliError(
+        2,
+        `markdownlint-cli2 execution failed for ${displayPath}: ${proc.error.message}`,
+      );
+    }
+    if (proc.signal !== null) {
+      throw new CliError(
+        2,
+        `markdownlint-cli2 terminated by signal ${proc.signal} for ${displayPath}.`,
+      );
+    }
+    if (proc.status === null) {
+      throw new CliError(
+        2,
+        `markdownlint-cli2 exited without a status code for ${displayPath}.`,
+      );
+    }
+    if (proc.status === 0) {
+      return [];
+    }
+    if (proc.status === 1) {
+      const combined = `${proc.stderr || ''}\n${proc.stdout || ''}`.trim();
+      if (combined.length === 0) {
+        return ['markdownlint-cli2 reported lint violations.'];
+      }
+      return combined
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => `markdownlint: ${line}`);
+    }
+    const detail = `${proc.stderr || ''}\n${proc.stdout || ''}`.trim();
+    throw new CliError(
+      2,
+      `markdownlint-cli2 failed with exit ${proc.status} for ${displayPath}${detail ? `: ${detail}` : ''}`,
+    );
+  }
+
+  /**
+   * Parses and validates the 5-key Semantic-Discovery YAML frontmatter block.
+   * @param {string[]} lines
+   * @param {string[]} violations
+   * @returns {{
+   *   frontmatter: Record<string, unknown> | null,
+   *   summary: string | null,
+   *   bodyStartIndex: number,
+   * }}
+   */
+  parseAndValidateFrontmatter(lines, violations) {
+    if (lines.length === 0 || lines[0] !== '---') {
+      violations.push('Document must start on line 1 with YAML frontmatter delimiter "---".');
+      return {frontmatter: null, summary: null, bodyStartIndex: 0};
+    }
+
+    let endIndex = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (lines[i] === '---') {
+        endIndex = i;
+        break;
+      }
+    }
+    if (endIndex < 0) {
+      violations.push('YAML frontmatter block is missing closing "---" delimiter.');
+      return {frontmatter: null, summary: null, bodyStartIndex: lines.length};
+    }
+
+    for (let i = 0; i <= endIndex; i += 1) {
+      if (/[ \t]+$/.test(lines[i])) {
+        violations.push(`Trailing whitespace in frontmatter (line ${i + 1}).`);
+      }
+    }
+
+    const fmText = `${lines.slice(1, endIndex).join('\n')}\n`;
+    let parsed;
+    try {
+      parsed = StrictYamlParser.parse(fmText, {allowDocumentStart: false});
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      violations.push(`Frontmatter YAML parse error: ${reason}`);
+      return {frontmatter: null, summary: null, bodyStartIndex: endIndex + 1};
+    }
+
+    if (!isPlainObject(parsed)) {
+      violations.push('Frontmatter must be a YAML mapping object.');
+      return {frontmatter: null, summary: null, bodyStartIndex: endIndex + 1};
+    }
+
+    const keys = Object.keys(parsed);
+    const matchesFour =
+      keys.length === REQUIRED_FRONTMATTER_KEYS.length &&
+      keys.every((k, idx) => k === REQUIRED_FRONTMATTER_KEYS[idx]);
+    const matchesFive =
+      keys.length === OPTIONAL_FRONTMATTER_KEYS.length &&
+      keys.every((k, idx) => k === OPTIONAL_FRONTMATTER_KEYS[idx]);
+
+    if (!matchesFour && !matchesFive) {
+      violations.push(
+        `Frontmatter keys must appear in exact order [title, description, topics, use_when] (with optional trailing not_for); got [${keys.join(', ')}].`,
+      );
+    }
+
+    let summary = null;
+    if (typeof parsed.title !== 'string') {
+      violations.push('Frontmatter "title" must be a string.');
+    } else {
+      if (parsed.title !== parsed.title.trim() || parsed.title.includes('\n')) {
+        violations.push('Frontmatter "title" must be a single trimmed line.');
+      }
+      if (parsed.title.length < 3 || parsed.title.length > 160) {
+        violations.push(
+          `Frontmatter "title" length must be 3-160 characters (got ${parsed.title.length}).`,
+        );
+      }
+      this.checkSemanticPurity('title', parsed.title, violations);
+    }
+
+    if (typeof parsed.description !== 'string') {
+      violations.push('Frontmatter "description" must be a string.');
+    } else {
+      const trimmedDesc = parsed.description.trim();
+      const words = trimmedDesc.length === 0 ? [] : trimmedDesc.split(/\s+/);
+      if (words.length < 60 || words.length > 140) {
+        violations.push(
+          `Frontmatter "description" must be 60-140 words (got ${words.length}).`,
+        );
+      }
+      const leadMatch = trimmedDesc.match(/^(.+?)[.!?](?:\s+|$)/s);
+      if (!leadMatch) {
+        violations.push(
+          'Frontmatter "description" must begin with a terminated leading sentence (8-22 words).',
+        );
+      } else {
+        const leadSentence = leadMatch[1].trim().replace(/\s+/g, ' ');
+        const leadWords = leadSentence.length === 0 ? [] : leadSentence.split(/\s+/);
+        if (leadWords.length < 8 || leadWords.length > 22) {
+          violations.push(
+            `Frontmatter "description" leading sentence must be 8-22 words (got ${leadWords.length}).`,
+          );
+        }
+        summary = leadSentence;
+      }
+      this.checkSemanticPurity('description', parsed.description, violations);
+    }
+
+    if (!Array.isArray(parsed.topics)) {
+      violations.push('Frontmatter "topics" must be an array.');
+    } else {
+      if (parsed.topics.length < 3 || parsed.topics.length > 12) {
+        violations.push(
+          `Frontmatter "topics" must contain 3-12 items (got ${parsed.topics.length}).`,
+        );
+      }
+      const seenTopics = new Set();
+      for (let i = 0; i < parsed.topics.length; i += 1) {
+        const item = parsed.topics[i];
+        if (typeof item !== 'string') {
+          violations.push(`Frontmatter "topics[${i}]" must be a string.`);
+          continue;
+        }
+        if (item.length < 2 || item.length > 80 || !TOPIC_RE.test(item)) {
+          violations.push(
+            `Frontmatter "topics[${i}]" must be lowercase kebab-case 2-80 chars (got "${item}").`,
+          );
+        }
+        if (seenTopics.has(item)) {
+          violations.push(`Duplicate topic "${item}" in frontmatter "topics".`);
+        }
+        seenTopics.add(item);
+        this.checkSemanticPurity(`topics[${i}]`, item, violations);
+      }
+    }
+
+    this.validateStringListField(parsed.use_when, 'use_when', 2, 6, violations);
+    if (Object.hasOwn(parsed, 'not_for')) {
+      this.validateStringListField(parsed.not_for, 'not_for', 1, 5, violations);
+    }
+
+    return {
+      frontmatter: parsed,
+      summary,
+      bodyStartIndex: endIndex + 1,
+    };
+  }
+
+  /**
+   * Validates `use_when` and conditional `not_for` string arrays.
+   * @param {unknown} value
+   * @param {string} fieldName
+   * @param {number} minItems
+   * @param {number} maxItems
+   * @param {string[]} violations
+   */
+  validateStringListField(value, fieldName, minItems, maxItems, violations) {
+    if (!Array.isArray(value)) {
+      violations.push(`Frontmatter "${fieldName}" must be an array.`);
+      return;
+    }
+    if (value.length < minItems || value.length > maxItems) {
+      violations.push(
+        `Frontmatter "${fieldName}" must contain ${minItems}-${maxItems} items (got ${value.length}).`,
+      );
+    }
+    const seen = new Set();
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      if (typeof item !== 'string') {
+        violations.push(`Frontmatter "${fieldName}[${i}]" must be a string.`);
+        continue;
+      }
+      const trimmed = item.trim();
+      if (trimmed !== item || item.includes('\n')) {
+        violations.push(
+          `Frontmatter "${fieldName}[${i}]" must be a single trimmed line.`,
+        );
+      }
+      if (trimmed.length < 10) {
+        violations.push(
+          `Frontmatter "${fieldName}[${i}]" must be at least 10 characters.`,
+        );
+      }
+      if (seen.has(trimmed)) {
+        violations.push(`Duplicate entry in frontmatter "${fieldName}".`);
+      }
+      seen.add(trimmed);
+      this.checkSemanticPurity(`${fieldName}[${i}]`, item, violations);
+    }
+  }
+
+  /**
+   * Enforces FM-02 semantic purity rules on a frontmatter string scalar.
+   * @param {string} fieldName
+   * @param {string} value
+   * @param {string[]} violations
+   */
+  checkSemanticPurity(fieldName, value, violations) {
+    if (TEMPLATE_DELIM_RE.test(value)) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains unresolved template delimiters.`,
+      );
+    }
+    if (SPEC_ID_RE.test(value) || INTERNAL_RULE_ID_RE.test(value)) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains an internal specification or rule ID.`,
+      );
+    }
+    if (VERSION_STRING_RE.test(value)) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains a version string or edition number.`,
+      );
+    }
+    if (
+      HASH_FULL_RE.test(value) ||
+      HASH_PREFIXED_RE.test(value) ||
+      HASH_SHORT_RE.test(value)
+    ) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains a commit hash or cryptographic digest.`,
+      );
+    }
+    if (
+      HOME_PATH_RE.test(value) ||
+      ABS_UNIX_PATH_RE.test(value) ||
+      REL_PATH_PREFIX_RE.test(value) ||
+      WIN_PATH_RE.test(value) ||
+      NUMBERED_DIR_RE.test(value) ||
+      TRAILING_SLASH_DIR_RE.test(value)
+    ) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains a filesystem path or directory token.`,
+      );
+    }
+    if (FILENAME_EXT_RE.test(value) || LOWERCASE_JS_FILENAME_RE.test(value)) {
+      violations.push(
+        `Frontmatter "${fieldName}" contains a filename literal.`,
+      );
+    }
+  }
+
+  /**
+   * Validates Markdown body rules: closed code fences, trailing spaces outside
+   * code fences, single H1 matching frontmatter title, no unresolved template
+   * delimiters outside code, and valid contained relative links.
+   * @param {string[]} lines
+   * @param {number} startIndex
+   * @param {Record<string, unknown> | null} frontmatter
+   * @param {string} docPath
+   * @param {string | null} rootDir
+   * @param {string[]} violations
+   */
+  validateBody(lines, startIndex, frontmatter, docPath, rootDir, violations) {
+    let fenceChar = '';
+    let fenceLen = 0;
+    let fenceOpenLine = -1;
+    let h1Count = 0;
+    let firstH1Text = null;
+    const headings = new Set();
+    let previousLevel = 0;
+    let paragraph = false;
+
+    for (let i = startIndex; i < lines.length; i += 1) {
+      const line = lines[i];
+      const lineNo = i + 1;
+
+      if (fenceChar !== '') {
+        const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ ]*$/);
+        if (
+          closeMatch &&
+          closeMatch[1][0] === fenceChar &&
+          closeMatch[1].length >= fenceLen
+        ) {
+          if (closeMatch[1] !== '```') violations.push(`Use a triple-backtick closing fence (line ${lineNo}).`);
+          fenceChar = '';
+          fenceLen = 0;
+          fenceOpenLine = -1;
+        }
+        continue;
+      }
+
+      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2];
+        if (marker !== '```' || !/^\s*[A-Za-z0-9][\w.+#-]*\s*$/.test(info)) {
+          violations.push(`Use triple backticks with a language identifier (line ${lineNo}).`);
+        }
+        paragraph = false;
+        if (marker[0] === '~' || !info.includes('`')) {
+          if (/[ \t]+$/.test(line)) {
+            violations.push(`Trailing whitespace on fence line (line ${lineNo}).`);
+          }
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          fenceOpenLine = lineNo;
+          continue;
+        }
+      }
+
+      if (/[ \t]+$/.test(line)) {
+        violations.push(`Trailing whitespace outside code fence (line ${lineNo}).`);
+      }
+
+      const heading = /^ {0,3}(#{1,6})(?: +|$)(.*)$/.exec(line);
+      if (heading) {
+        const level = heading[1].length;
+        const title = heading[2].replace(/(?:^| +)#+ *$/, '').trim();
+        const key = title.toLowerCase();
+        if (level > previousLevel + 1) violations.push(`Skipped heading level (line ${lineNo}).`);
+        if (headings.has(key)) violations.push(`Duplicate heading (line ${lineNo}).`);
+        if (/[.,;:!?]$/.test(title)) violations.push(`Heading ends in punctuation (line ${lineNo}).`);
+        headings.add(key);
+        if (level === 1 && ++h1Count === 1) {
+          firstH1Text = title;
+          if (previousLevel) violations.push(`H1 must precede lower-level headings (line ${lineNo}).`);
+          let next = i + 1;
+          while (next < lines.length && !lines[next].trim()) next += 1;
+          if (!/^\*\*Specification ID:\*\* `[A-Z][A-Z0-9-]*@[a-z][a-z0-9-]*`\.$/.test(lines[next] || '')) {
+            violations.push('Expected a Specification ID on the first nonblank line after H1.');
+          }
+        }
+        previousLevel = level;
+      }
+      if (paragraph && /^ {0,3}(?:=+|-+) *$/.test(line)) {
+        violations.push(`Setext headings are prohibited (line ${lineNo}).`);
+      }
+      paragraph = !heading && !!line.trim() && !/^ {0,3}(?:[-+*] +|>|\||[0-9]+[.)] +)/.test(line);
+      const strippedCode = this.stripInlineCodeSpans(line);
+      if (/<(?:!--|!\[CDATA\[|![A-Z]|[?]|\/?[A-Za-z][\w-]*(?=[\s/>]))/.test(strippedCode)) {
+        violations.push(`Raw HTML is prohibited (line ${lineNo}).`);
+      }
+      if (TEMPLATE_DELIM_RE.test(strippedCode)) {
+        violations.push(
+          `Unresolved template delimiter outside code (line ${lineNo}).`,
+        );
+      }
+
+      if (/<file:[^ >]*>/i.test(strippedCode)) violations.push(`Absolute file link (line ${lineNo}).`);
+      for (const target of this.extractLinkTargets(strippedCode)) {
+        if (/^(?:\/|file:)/i.test(target)) {
+          violations.push(`Absolute file link (line ${lineNo}).`);
+        } else if (rootDir !== null) {
+          this.validateRelativeLink(target, docPath, rootDir, lineNo, violations);
+        }
+      }
+    }
+
+    if (fenceChar !== '') {
+      violations.push(`Unclosed fenced code block opened at line ${fenceOpenLine}.`);
+    }
+
+    if (h1Count === 0) {
+      violations.push('Document body must contain exactly one ATX H1 heading matching frontmatter title.');
+    } else if (h1Count > 1) {
+      violations.push(`Document body must contain only one H1 heading (found ${h1Count}).`);
+    } else if (
+      frontmatter !== null &&
+      typeof frontmatter.title === 'string' &&
+      firstH1Text !== frontmatter.title
+    ) {
+      violations.push(
+        `Document H1 "${firstH1Text}" does not match frontmatter title "${frontmatter.title}".`,
+      );
+    }
+  }
+
+  /**
+   * Replaces CommonMark inline code spans with spaces while preserving line layout.
+   * @param {string} line
+   * @returns {string}
+   */
+  stripInlineCodeSpans(line) {
+    let out = '';
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] !== '`') {
+        out += line[i];
+        i += 1;
+        continue;
+      }
+      let tickCount = 0;
+      while (i + tickCount < line.length && line[i + tickCount] === '`') {
+        tickCount += 1;
+      }
+      const closer = '`'.repeat(tickCount);
+      let search = i + tickCount;
+      let closePos = -1;
+      while (search < line.length) {
+        const candidate = line.indexOf(closer, search);
+        if (candidate < 0) {
+          break;
+        }
+        const beforeOk = candidate === 0 || line[candidate - 1] !== '`';
+        const afterPos = candidate + tickCount;
+        const afterOk = afterPos >= line.length || line[afterPos] !== '`';
+        if (beforeOk && afterOk) {
+          closePos = candidate;
+          break;
+        }
+        search = candidate + 1;
+      }
+      if (closePos >= 0) {
+        out += ' '.repeat(closePos + tickCount - i);
+        i = closePos + tickCount;
+      } else {
+        out += closer;
+        i += tickCount;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Extracts inline link/image destinations and reference-link definitions from
+   * a code-stripped Markdown line.
+   * @param {string} line
+   * @returns {string[]}
+   */
+  extractLinkTargets(line) {
+    const targets = [];
+
+    const refDefMatch = line.match(/^ {0,3}\[[^\]]+\]:\s*(.+)$/);
+    if (refDefMatch) {
+      const dest = this.parseDestinationToken(refDefMatch[1]);
+      if (dest !== null) {
+        targets.push(dest);
+      }
+      return targets;
+    }
+
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line[i] === '[') {
+        let depth = 1;
+        let j = i + 1;
+        while (j < line.length && depth > 0) {
+          if (line[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (line[j] === '[') {
+            depth += 1;
+          } else if (line[j] === ']') {
+            depth -= 1;
+          }
+          j += 1;
+        }
+        if (depth === 0 && line[j] === '(') {
+          let parenDepth = 1;
+          let k = j + 1;
+          while (k < line.length && parenDepth > 0) {
+            if (line[k] === '\\') {
+              k += 2;
+              continue;
+            }
+            if (line[k] === '(') {
+              parenDepth += 1;
+            } else if (line[k] === ')') {
+              parenDepth -= 1;
+            }
+            k += 1;
+          }
+          if (parenDepth === 0) {
+            const rawInner = line.slice(j + 1, k - 1).trim();
+            const dest = this.parseDestinationToken(rawInner);
+            if (dest !== null) {
+              targets.push(dest);
+            }
+            i = k;
+            continue;
+          }
+        }
+      }
+      i += 1;
+    }
+    return targets;
+  }
+
+  /**
+   * Parses the URL/path portion of a Markdown link destination.
+   * @param {string} raw
+   * @returns {string | null}
+   */
+  parseDestinationToken(raw) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    if (trimmed.startsWith('<')) {
+      const end = trimmed.indexOf('>');
+      if (end > 1) {
+        return trimmed.slice(1, end).trim();
+      }
+      return null;
+    }
+    const wsIndex = trimmed.search(/\s/);
+    return wsIndex >= 0 ? trimmed.slice(0, wsIndex) : trimmed;
+  }
+
+  /**
+   * Verifies a relative Markdown link resolves inside `rootDir` to an existing
+   * non-symlink target.
+   * @param {string} target
+   * @param {string} docPath
+   * @param {string} rootDir
+   * @param {number} lineNo
+   * @param {string[]} violations
+   */
+  validateRelativeLink(target, docPath, rootDir, lineNo, violations) {
+    if (target.startsWith('#') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
+      return;
+    }
+    const cleanTarget = target.split('#')[0].split('?')[0];
+    if (cleanTarget.length === 0) {
+      return;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(cleanTarget);
+    } catch {
+      violations.push(
+        `Malformed percent-encoding in relative link "${target}" (line ${lineNo}).`,
+      );
+      return;
+    }
+
+    const resolvedTarget = path.resolve(path.dirname(docPath), decoded);
+    const relFromRoot = path.relative(rootDir, resolvedTarget);
+    if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+      violations.push(
+        `Relative link "${target}" escapes root directory ${rootDir} (line ${lineNo}).`,
+      );
+      return;
+    }
+
+    const parts = relFromRoot === '' ? [] : relFromRoot.split(path.sep);
+    let cur = rootDir;
+    for (const part of parts) {
+      cur = path.join(cur, part);
+      const st = lstatOrNull(cur);
+      if (st === null) {
+        violations.push(
+          `Broken relative link "${target}" (line ${lineNo}).`,
+        );
+        return;
+      }
+      if (st.isSymbolicLink()) {
+        violations.push(
+          `Relative link "${target}" traverses a symlink at ${cur} (line ${lineNo}).`,
+        );
+        return;
+      }
+    }
+  }
+}
+
+/**
+ * Generic RFC 4180 CRLF `INDEX.csv` catalog manager operating on any root
+ * directory without hardcoded host operational domain lists or exemptions.
+ */
+export class CatalogManager {
+  /**
+   * @param {DocumentValidator} [validator]
+   */
+  constructor(validator = new DocumentValidator()) {
+    this.validator = validator;
+  }
+
+  /**
+   * Verifies `<rootDir>/INDEX.csv` matches the live validated documents in
+   * `rootDir`. Valid when `0` documents exist.
+   * @param {string} rootDir
+   * @returns {{count: number, indexPath: string}}
+   */
+  checkIndex(rootDir) {
+    const resolvedRoot = assertRealDirectory(rootDir, 'Catalog root');
+    const scan = this.scanRoot(resolvedRoot);
+    const violations = [...scan.violations];
+
+    const indexPath = path.join(resolvedRoot, 'INDEX.csv');
+    const st = lstatOrNull(indexPath);
+    if (st === null) {
+      violations.push(`Missing catalog file: ${indexPath}`);
+    } else if (st.isSymbolicLink()) {
+      throw new CliError(2, `INDEX.csv must not be a symlink: ${indexPath}`);
+    } else if (!st.isFile()) {
+      throw new CliError(2, `INDEX.csv must be a regular file: ${indexPath}`);
+    } else {
+      let actualBuf;
+      try {
+        actualBuf = fs.readFileSync(indexPath);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new CliError(2, `Unable to read INDEX.csv (${indexPath}): ${reason}`);
+      }
+      const csvViolations = CatalogManager.validateCsvBuffer(actualBuf);
+      violations.push(...csvViolations);
+
+      if (violations.length === 0) {
+        const expectedBuf = Buffer.from(CatalogManager.renderCsv(scan.rows), 'utf8');
+        if (!actualBuf.equals(expectedBuf)) {
+          violations.push(
+            `INDEX.csv does not match live catalog state (${scan.rows.length} document(s)). Run --write-index --root ${resolvedRoot}.`,
+          );
+        }
+      }
+    }
+
+    if (violations.length > 0) {
+      throw new CliError(
+        1,
+        `Catalog verification failed for ${resolvedRoot}:`,
+        violations,
+      );
+    }
+    return {count: scan.rows.length, indexPath};
+  }
+
+  /**
+   * Atomically generates and writes `<rootDir>/INDEX.csv` in RFC 4180 CRLF
+   * format with mode `0600`.
+   * @param {string} rootDir
+   * @returns {{count: number, indexPath: string}}
+   */
+  writeIndex(rootDir) {
+    const resolvedRoot = assertRealDirectory(rootDir, 'Catalog root');
+    const indexPath = path.join(resolvedRoot, 'INDEX.csv');
+    const existing = lstatOrNull(indexPath);
+    if (existing !== null) {
+      if (existing.isSymbolicLink()) {
+        throw new CliError(2, `INDEX.csv must not be a symlink: ${indexPath}`);
+      }
+      if (!existing.isFile()) {
+        throw new CliError(2, `INDEX.csv must be a regular file: ${indexPath}`);
+      }
+    }
+
+    const scan = this.scanRoot(resolvedRoot);
+    if (scan.violations.length > 0) {
+      throw new CliError(
+        1,
+        `Cannot write INDEX.csv due to validation errors in ${resolvedRoot}:`,
+        scan.violations,
+      );
+    }
+
+    const payload = Buffer.from(CatalogManager.renderCsv(scan.rows), 'utf8');
+    this.atomicWriteFile(resolvedRoot, indexPath, payload);
+    return {count: scan.rows.length, indexPath};
+  }
+
+  /**
+   * Scans `rootDir` recursively enforcing depth `1`-`3`, kebab-case directory
+   * names, no root-level `.md` files, and zero symlinks.
+   * @param {string} rootDir
+   * @returns {{
+   *   rows: Array<{domain: string, title: string, path: string, summary: string}>,
+   *   violations: string[],
+   * }}
+   */
+  scanRoot(rootDir) {
+    const rows = [];
+    const violations = [];
+    this.walkDirectory(rootDir, rootDir, 0, rows, violations);
+    rows.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return {rows, violations};
+  }
+
+  /**
+   * Recursive directory walker for `scanRoot`.
+   * @param {string} rootDir
+   * @param {string} currentDir
+   * @param {number} depth
+   * @param {Array<{domain: string, title: string, path: string, summary: string}>} rows
+   * @param {string[]} violations
+   */
+  walkDirectory(rootDir, currentDir, depth, rows, violations) {
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, {withFileTypes: true});
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read directory ${currentDir}: ${reason}`);
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      const st = lstatOrNull(fullPath);
+      if (st === null) {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        throw new CliError(2, `Symlink prohibited inside catalog tree: ${fullPath}`);
+      }
+
+      if (depth === 0 && entry.name === 'INDEX.csv') {
+        if (!st.isFile()) {
+          violations.push(`INDEX.csv must be a regular file: ${fullPath}`);
+        }
+        continue;
+      }
+
+      if (st.isDirectory()) {
+        if (depth >= 3) {
+          violations.push(
+            `Directory exceeds maximum catalog depth of 3: ${path.relative(rootDir, fullPath)}`,
+          );
+          continue;
+        }
+        if (!DIR_SEGMENT_RE.test(entry.name)) {
+          violations.push(
+            `Directory segment "${entry.name}" must match ^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$ (${path.relative(rootDir, fullPath)}).`,
+          );
+          continue;
+        }
+        this.walkDirectory(rootDir, fullPath, depth + 1, rows, violations);
+        continue;
+      }
+
+      if (!st.isFile()) {
+        throw new CliError(2, `Non-regular file prohibited inside catalog tree: ${fullPath}`);
+      }
+
+      if (entry.name.endsWith('.md')) {
+        const relPosix = path.relative(rootDir, fullPath).split(path.sep).join('/');
+        if (depth === 0) {
+          violations.push(
+            `Root-level Markdown file is prohibited in catalog root: ${relPosix}`,
+          );
+          continue;
+        }
+        const doc = this.validator.validateNativeFile(fullPath, {
+          rootDir,
+          catalogMode: true,
+        });
+        if (doc.violations.length > 0) {
+          for (const msg of doc.violations) {
+            violations.push(`${relPosix}: ${msg}`);
+          }
+          continue;
+        }
+        const domain = relPosix.split('/')[0];
+        rows.push({
+          domain,
+          title: String(doc.frontmatter.title),
+          path: relPosix,
+          summary: String(doc.summary),
+        });
+      }
+    }
+  }
+
+  /**
+   * Renders catalog rows into canonical RFC 4180 CRLF CSV using minimal quoting.
+   * @param {Array<{domain: string, title: string, path: string, summary: string}>} rows
+   * @returns {string}
+   */
+  static renderCsv(rows) {
+    const lines = [CATALOG_HEADER_LINE];
+    for (const row of rows) {
+      lines.push(
+        [
+          CatalogManager.escapeCsvField(row.domain),
+          CatalogManager.escapeCsvField(row.title),
+          CatalogManager.escapeCsvField(row.path),
+          CatalogManager.escapeCsvField(row.summary),
+        ].join(','),
+      );
+    }
+    return `${lines.join('\r\n')}\r\n`;
+  }
+
+  /**
+   * Applies RFC 4180 minimal quoting (`QUOTE_MINIMAL`) to a single CSV field.
+   * @param {string} value
+   * @returns {string}
+   */
+  static escapeCsvField(value) {
+    if (/[",\r\n]/.test(value)) {
+      return `"${value.replace(/"/g, '""')}"`;
+    }
+    return value;
+  }
+
+  /**
+   * Validates raw bytes of an `INDEX.csv` file for UTF-8, strict CRLF, RFC 4180
+   * field syntax, and exact 4-column header.
+   * @param {Buffer} buffer
+   * @returns {string[]}
+   */
+  static validateCsvBuffer(buffer) {
+    const violations = [];
+    if (buffer.length === 0) {
+      violations.push('INDEX.csv is empty.');
+      return violations;
+    }
+    if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+      violations.push('INDEX.csv must not contain a UTF-8 BOM.');
+    }
+    if (buffer.includes(0x00)) {
+      violations.push('INDEX.csv must not contain NUL bytes.');
+    }
+
+    let text;
+    try {
+      text = UTF8_DECODER.decode(buffer);
+    } catch {
+      violations.push('INDEX.csv is not valid UTF-8.');
+      return violations;
+    }
+
+    if (!text.endsWith('\r\n')) {
+      violations.push('INDEX.csv must end with CRLF (\\r\\n).');
+    }
+    for (let i = 0; i < text.length; i += 1) {
+      if (text[i] === '\r' && text[i + 1] !== '\n') {
+        violations.push('INDEX.csv contains a bare CR without LF.');
+        break;
+      }
+      if (text[i] === '\n' && (i === 0 || text[i - 1] !== '\r')) {
+        violations.push('INDEX.csv contains a bare LF without CR.');
+        break;
+      }
+    }
+    if (violations.length > 0) {
+      return violations;
+    }
+
+    const records = text.slice(0, -2).split('\r\n');
+    if (records.length === 0 || records[0] !== CATALOG_HEADER_LINE) {
+      violations.push(`INDEX.csv header must equal "${CATALOG_HEADER_LINE}".`);
+      return violations;
+    }
+
+    for (let idx = 1; idx < records.length; idx += 1) {
+      const line = records[idx];
+      if (line.length === 0) {
+        violations.push(`INDEX.csv contains an empty row (line ${idx + 1}).`);
+        continue;
+      }
+      const parsed = CatalogManager.parseCsvRecord(line);
+      if (parsed === null) {
+        violations.push(`INDEX.csv has malformed RFC 4180 CSV syntax (line ${idx + 1}).`);
+      } else if (parsed.length !== CATALOG_HEADER.length) {
+        violations.push(
+          `INDEX.csv row ${idx + 1} must have ${CATALOG_HEADER.length} columns (got ${parsed.length}).`,
+        );
+      }
+    }
+    return violations;
+  }
+
+  /**
+   * Parses one single-line RFC 4180 CSV record or returns `null` on syntax error.
+   * @param {string} line
+   * @returns {string[] | null}
+   */
+  static parseCsvRecord(line) {
+    const fields = [];
+    let i = 0;
+    while (i <= line.length) {
+      if (line[i] === '"') {
+        let field = '';
+        i += 1;
+        let closed = false;
+        while (i < line.length) {
+          if (line[i] === '"') {
+            if (line[i + 1] === '"') {
+              field += '"';
+              i += 2;
+              continue;
+            }
+            closed = true;
+            i += 1;
+            break;
+          }
+          field += line[i];
+          i += 1;
+        }
+        if (!closed) {
+          return null;
+        }
+        fields.push(field);
+        if (i === line.length) {
+          break;
+        }
+        if (line[i] !== ',') {
+          return null;
+        }
+        i += 1;
+        if (i === line.length) {
+          fields.push('');
+          break;
+        }
+      } else {
+        let field = '';
+        while (i < line.length && line[i] !== ',') {
+          if (line[i] === '"') {
+            return null;
+          }
+          field += line[i];
+          i += 1;
+        }
+        fields.push(field);
+        if (i === line.length) {
+          break;
+        }
+        i += 1;
+        if (i === line.length) {
+          fields.push('');
+          break;
+        }
+      }
+    }
+    return fields;
+  }
+
+  /**
+   * Writes `payload` atomically with exclusive linking on creation or rename on replacement.
+   * @param {string} dirPath
+   * @param {string} targetPath
+   * @param {Buffer} payload
+   * @param {number} [mode]
+   * @param {string | fs.BigIntStats} [publication] Existing document identity, 'create', or index 'replace'.
+   */
+  atomicWriteFile(dirPath, targetPath, payload, mode = 0o600, publication = 'replace') {
+    const tmpName = `.doc-creator.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+    const tmpPath = path.join(dirPath, tmpName);
+    const openFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW || 0);
+
+    let fd = null;
+    let ownsTemp = false;
+    try {
+      fd = fs.openSync(tmpPath, openFlags, 0o600);
+      ownsTemp = true;
+      let written = 0;
+      while (written < payload.length) {
+        const count = fs.writeSync(fd, payload, written, payload.length - written);
+        if (count <= 0) {
+          throw new Error('Short write while writing temporary file.');
+        }
+        written += count;
+      }
+      fs.fchmodSync(fd, mode);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+
+      if (publication === 'create') {
+        fs.linkSync(tmpPath, targetPath);
+        fs.unlinkSync(tmpPath);
+      } else {
+        if (publication !== 'replace') {
+          const current = fs.lstatSync(targetPath, {bigint: true});
+          if (current.dev !== publication.dev || current.ino !== publication.ino ||
+              current.ctimeNs !== publication.ctimeNs) throw new CliError(2, 'Revision target changed.');
+        }
+        fs.renameSync(tmpPath, targetPath);
+      }
+      ownsTemp = false;
+
+      try {
+        const dirFd = fs.openSync(dirPath, fs.constants.O_RDONLY);
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is best-effort across filesystems.
+      }
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error during cleanup.
+        }
+      }
+      if (ownsTemp) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Preserve the original write error.
+        }
+      }
+      if (err instanceof CliError) {
+        throw err;
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Atomic write failed for ${targetPath}: ${reason}`);
+    }
+  }
+}
+
+/** Selects live structured blocks, ignoring examples nested inside other fences. */
+function modeDecisions(blob, filename, workspace, destination) {
+  const text = UTF8_DECODER.decode(blob);
+  const recordName = /(?:^|[-_])(?:decision[-_](?:log|register)|phase(?:[-_][\w-]+)?[-_]report)(?:[-_][\w-]+)?\.md$/i;
+  const recordHeading = /^#{1,6} .*\b(?:decision (?:log|register)|phase(?: \d+)? report)\b/i;
+  let isRecord = recordName.test(path.basename(filename));
+  const blocks = [];
+  let fence = '';
+  let start = -1;
+  const lines = text.split('\n');
+  for (const [index, line] of lines.entries()) {
+    if (!fence && recordHeading.test(line)) isRecord = true;
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    if (!fence) {
+      fence = match[1];
+      if (line === '```doc-creator-exception') start = index + 1;
+    } else if (match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) {
+      if (start !== -1) blocks.push(StrictYamlParser.parse(lines.slice(start, index).join('\n')));
+      start = -1;
+      fence = '';
+    }
+  }
+  if (!isRecord) return [];
+  if (start !== -1) throw new CliError(2, 'Unclosed exception block.');
+  return blocks.filter((item) => isPlainObject(item) && typeof item.destination === 'string' &&
+    item.destination !== '' && path.resolve(workspace, item.destination) === destination);
+}
+
+/** Verifies a unique, current mode decision in the owning workspace's committed records. */
+function verifyModeException(loaded, record, destination) {
+  const workspace = loaded.workspaceRoot;
+  if (!workspace || !record) throw new CliError(2, 'Mode 0640 requires --workspace and --exception.');
+  const file = assertContainedNoSymlink(workspace, path.resolve(workspace, record), 'Exception record');
+  assertRealFile(file, 'Exception record');
+  if (path.extname(file) !== '.md' || fs.statSync(file).size > MAX_FILE_BYTES) {
+    throw new CliError(2, 'Expected a Markdown decision log or phase report within the size limit.');
+  }
+  const git = (args) => {
+    const result = spawnSync('git', args, {
+      cwd: workspace, timeout: 5000, maxBuffer: MAX_FILE_BYTES, stdio: ['ignore', 'pipe', 'pipe'],
+      env: {PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1'},
+    });
+    if (result.error || result.status !== 0) throw new CliError(2, 'Unable to verify the committed exception record.');
+    return result.stdout;
+  };
+  if (git(['rev-parse', '--show-toplevel']).toString().trimEnd() !== workspace) {
+    throw new CliError(2, '--workspace must be the repository owning the exception.');
+  }
+  const relative = path.relative(workspace, file);
+  const head = git(['rev-parse', '--verify', 'HEAD']).toString().trimEnd();
+  const committed = git(['cat-file', 'blob', `${head}:${relative}`]);
+  if (!committed.equals(fs.readFileSync(file)) || !committed.equals(git(['cat-file', 'blob', `:${relative}`]))) {
+    throw new CliError(2, 'Exception evidence differs from the committed record.');
+  }
+  const matches = modeDecisions(committed, relative, workspace, destination);
+  if (matches.length !== 1) throw new CliError(2, 'Expected one decision for this exact destination.');
+  const records = git(['grep', '--no-textconv', '--threads=1', '-lz', '-e', '^```doc-creator-exception$', head, '--', '*.md']);
+  for (const ref of UTF8_DECODER.decode(records).split('\0')) {
+    if (!ref || ref === `${head}:${relative}`) continue;
+    if (modeDecisions(git(['cat-file', 'blob', ref]), ref.slice(head.length + 1), workspace, destination).length) {
+      throw new CliError(2, 'Multiple committed records decide this destination.');
+    }
+  }
+  const decision = matches[0];
+  const {approved_on: issued, expires_on: expires} = decision;
+  const validDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+  const today = new Date().toISOString().slice(0, 10);
+  if (Object.keys(decision).length !== 9 || decision.status !== 'approved' || decision.criterion !== 'CPS-003' ||
+      decision.approver !== loaded.authorityRole || decision.mode !== '0640' ||
+      typeof decision.rationale !== 'string' || !decision.rationale.trim() ||
+      typeof decision.controls !== 'string' || !decision.controls.trim() ||
+      !validDate(issued) || !validDate(expires) || issued > today || expires <= today) {
+    throw new CliError(2, 'The decision lacks current, applicable authority approval.');
+  }
+  const limit = new Date(issued);
+  const day = limit.getUTCDate();
+  limit.setUTCDate(1);
+  limit.setUTCMonth(limit.getUTCMonth() + loaded.settings.document.review_cycle_months);
+  const last = new Date(limit);
+  last.setUTCMonth(last.getUTCMonth() + 1, 0);
+  limit.setUTCDate(Math.min(day, last.getUTCDate()));
+  if (!Number.isFinite(limit.getTime()) || Date.parse(expires) > limit.getTime()) {
+    throw new CliError(2, 'Exception validity exceeds the configured review period.');
+  }
+}
+
+/** Reads at most one document and verifies UTF-8 before any destination mutation. */
+function readDocumentInput() {
+  const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const count = fs.readSync(0, buffer, length, buffer.length - length, null);
+    if (!count) break;
+    length += count;
+  }
+  if (length > MAX_FILE_BYTES) throw new CliError(1, 'Document input exceeds the size limit.');
+  const payload = buffer.subarray(0, length);
+  try {
+    UTF8_DECODER.decode(payload);
+  } catch {
+    throw new CliError(1, 'Document input must be valid UTF-8.');
+  }
+  return payload;
+}
+
+/** Pins each Linux directory while traversing the authorized document root. */
+function writeDocument(parsed, loaded) {
+  const root = assertRealDirectory(parsed.rootDir || loaded.workspaceRoot, 'Document root');
+  const target = path.resolve(root, parsed.files[0]);
+  const relative = path.relative(root, target);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new CliError(2, 'Document destination must be inside the authorized root.');
+  }
+  const existing = parsed.revise ? fs.lstatSync(assertContainedNoSymlink(root, target, 'Revision target'), {bigint: true}) : null;
+  if (existing && !existing.isFile()) throw new CliError(2, 'Revision requires an existing regular file.');
+  const payload = readDocumentInput();
+  const mode = loaded.settings.output.file_mode;
+  if (mode === '0640') verifyModeException(loaded, parsed.exception, target);
+  else if (parsed.exception !== null) throw new CliError(2, '--exception applies only to mode 0640.');
+  const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  const components = target.split(path.sep).filter(Boolean);
+  const name = components.pop();
+  let fd = fs.openSync(path.parse(root).root, flags);
+  try {
+    const rootDepth = root.split(path.sep).filter(Boolean).length;
+    for (const [depth, part] of components.entries()) {
+      const child = path.join('/proc/self/fd', String(fd), part);
+      let next;
+      try {
+        next = fs.openSync(child, flags);
+      } catch (err) {
+        if (err.code !== 'ENOENT' || parsed.revise || depth < rootDepth) throw err;
+        try {
+          fs.mkdirSync(child, {mode: 0o700});
+        } catch (createError) {
+          if (createError.code !== 'EEXIST') throw createError;
+        }
+        next = fs.openSync(child, flags);
+      }
+      fs.closeSync(fd);
+      fd = next;
+    }
+    const dir = path.join('/proc/self/fd', String(fd));
+    const file = path.join(dir, name);
+    new CatalogManager().atomicWriteFile(dir, file, payload, Number.parseInt(mode, 8), parsed.revise ? existing : 'create');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * CLI argument parser and command dispatcher.
+ */
+export class CliRunner {
+  /**
+   * @param {{
+   *   stdout?: (chunk: string) => void,
+   *   stderr?: (chunk: string) => void,
+   *   validatorOptions?: {execPath?: string, envPath?: string, timeoutMs?: number},
+   * }} [io]
+   */
+  constructor(io = {}) {
+    this.stdout = io.stdout || ((chunk) => process.stdout.write(chunk));
+    this.stderr = io.stderr || ((chunk) => process.stderr.write(chunk));
+    this.validatorOptions = io.validatorOptions || {};
+  }
+
+  /**
+   * Returns concise CLI help text.
+   * @returns {string}
+   */
+  static helpText() {
+    return [
+      `doc-creator v${VERSION} — Layer-1 Document Generator CLI`,
+      '',
+      'Usage:',
+      '  node doc-creator.node.mjs --help | -h',
+      '  node doc-creator.node.mjs --version | -V',
+      '  node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>]',
+      '  node doc-creator.node.mjs --settings-get <dot.path> [--config-dir <dir>] [--workspace <dir>]',
+      '  node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>]',
+      '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '  node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--revise] [--exception <record>]',
+      '    Read UTF-8 stdin. Relative destinations use --root or the explicit workspace. --revise selects an existing file.',
+      '    For 0640, supply a committed Markdown decision log or phase report relative to --workspace.',
+      '    Use a doc-creator-exception fenced YAML block: criterion (CPS-003), status (approved), approver (base maintainer.role),',
+      '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
+      '  node doc-creator.node.mjs --check-index --root <dir>',
+      '  node doc-creator.node.mjs --write-index --root <dir>',
+      '',
+      'Exit codes:',
+      '  0  Success',
+      '  1  Validation violation or missing setting',
+      '  2  Usage error, symlink/filesystem/prerequisite failure, or unavailable optional validator',
+      '',
+    ].join('\n');
+  }
+
+  /**
+   * Executes the CLI against `argv` (without `node` and script path) and
+   * returns the deterministic exit code (`0`, `1`, or `2`).
+   * @param {string[]} argv
+   * @returns {number}
+   */
+  run(argv) {
+    try {
+      const parsed = this.parseArgs(argv);
+      return this.dispatch(parsed);
+    } catch (err) {
+      if (err instanceof CliError) {
+        this.stderr(`ERROR: ${err.message}\n`);
+        for (const detail of err.details) {
+          this.stderr(`  - ${detail}\n`);
+        }
+        return err.exitCode;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.stderr(`ERROR: ${message}\n`);
+      return 2;
+    }
+  }
+
+  /**
+   * Parses CLI flags and enforces mutually exclusive modes and required values.
+   * @param {string[]} argv
+   * @returns {{
+   *   mode: string,
+   *   settingsKey: string | null,
+   *   revise: boolean,
+   *   exception: string | null,
+   *   configDir: string | null,
+   *   workspaceDir: string | null,
+   *   rootDir: string | null,
+   *   markdownlintConfig: string | null,
+   *   files: string[],
+   * }}
+   */
+  parseArgs(argv) {
+    if (!Array.isArray(argv) || argv.length === 0) {
+      throw new CliError(
+        2,
+        'No arguments provided. Use --help for usage.',
+      );
+    }
+
+    let mode = null;
+    let revise = false;
+    let exception = null;
+    let settingsKey = null;
+    let configDir = null;
+    let workspaceDir = null;
+    let rootDir = null;
+    let markdownlintConfig = null;
+    const files = [];
+    let endOfOptions = false;
+
+    const setMode = (nextMode) => {
+      if (mode !== null) {
+        throw new CliError(
+          2,
+          `Conflicting command modes: --${mode} and --${nextMode}.`,
+        );
+      }
+      mode = nextMode;
+    };
+
+    const requireOptionValue = (flag, idx) => {
+      if (idx + 1 >= argv.length) {
+        throw new CliError(2, `Missing value for option ${flag}.`);
+      }
+      const val = argv[idx + 1];
+      if (val.length === 0 || val.startsWith('-')) {
+        throw new CliError(2, `Invalid value "${val}" for option ${flag}.`);
+      }
+      return val;
+    };
+
+    for (let i = 0; i < argv.length; i += 1) {
+      const arg = argv[i];
+      if (endOfOptions) {
+        files.push(arg);
+        continue;
+      }
+      if (arg === '--') {
+        endOfOptions = true;
+        continue;
+      }
+
+      switch (arg) {
+        case '--help':
+        case '-h':
+          setMode('help');
+          break;
+        case '--version':
+        case '-V':
+          setMode('version');
+          break;
+        case '--check-config':
+          setMode('check-config');
+          break;
+        case '--settings-get':
+          setMode('settings-get');
+          settingsKey = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--resolve-specs':
+          setMode('resolve-specs');
+          break;
+        case '--check-doc':
+          setMode('check-doc');
+          break;
+        case '--write-doc':
+          setMode('write-doc');
+          files.push(requireOptionValue(arg, i));
+          i += 1;
+          break;
+        case '--revise':
+          if (revise) throw new CliError(2, 'Duplicate --revise.');
+          revise = true;
+          break;
+        case '--exception':
+          if (exception !== null) throw new CliError(2, 'Duplicate --exception.');
+          exception = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--check-index':
+          setMode('check-index');
+          break;
+        case '--write-index':
+          setMode('write-index');
+          break;
+        case '--config-dir':
+          if (configDir !== null) {
+            throw new CliError(2, 'Option --config-dir may only be provided once.');
+          }
+          configDir = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--workspace':
+          if (workspaceDir !== null) {
+            throw new CliError(2, 'Option --workspace may only be provided once.');
+          }
+          workspaceDir = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--root':
+          if (rootDir !== null) {
+            throw new CliError(2, 'Option --root may only be provided once.');
+          }
+          rootDir = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--markdownlint-config':
+          if (markdownlintConfig !== null) {
+            throw new CliError(
+              2,
+              'Option --markdownlint-config may only be provided once.',
+            );
+          }
+          markdownlintConfig = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        default:
+          if (arg.startsWith('-')) {
+            throw new CliError(2, `Unknown option: ${arg}`);
+          }
+          files.push(arg);
+          break;
+      }
+    }
+
+    if (mode === null) {
+      throw new CliError(2, 'No command mode specified. Use --help for usage.');
+    }
+
+    const parsed = {
+      mode,
+      revise,
+      exception,
+      settingsKey,
+      configDir,
+      workspaceDir,
+      rootDir,
+      markdownlintConfig,
+      files,
+    };
+    this.validateModeOptions(parsed);
+    return parsed;
+  }
+
+  /**
+   * Rejects disallowed or missing option combinations per mode.
+   * @param {{
+   *   mode: string,
+   *   settingsKey: string | null,
+   *   revise: boolean,
+   *   exception: string | null,
+   *   configDir: string | null,
+   *   workspaceDir: string | null,
+   *   rootDir: string | null,
+   *   markdownlintConfig: string | null,
+   *   files: string[],
+   * }} parsed
+   */
+  validateModeOptions(parsed) {
+    if ((parsed.revise || parsed.exception !== null) && parsed.mode !== 'write-doc') {
+      throw new CliError(2, '--revise and --exception require --write-doc.');
+    }
+    const rejectExtras = (allowed) => {
+      if (!allowed.configDir && parsed.configDir !== null) {
+        throw new CliError(2, `--config-dir is not valid with --${parsed.mode}.`);
+      }
+      if (!allowed.workspaceDir && parsed.workspaceDir !== null) {
+        throw new CliError(2, `--workspace is not valid with --${parsed.mode}.`);
+      }
+      if (!allowed.rootDir && parsed.rootDir !== null) {
+        throw new CliError(2, `--root is not valid with --${parsed.mode}.`);
+      }
+      if (!allowed.markdownlintConfig && parsed.markdownlintConfig !== null) {
+        throw new CliError(
+          2,
+          `--markdownlint-config is not valid with --${parsed.mode}.`,
+        );
+      }
+      if (!allowed.files && parsed.files.length > 0) {
+        throw new CliError(
+          2,
+          `Unexpected positional arguments for --${parsed.mode}: ${parsed.files.join(', ')}`,
+        );
+      }
+    };
+
+    switch (parsed.mode) {
+      case 'help':
+      case 'version':
+        rejectExtras({});
+        break;
+      case 'check-config':
+      case 'settings-get':
+      case 'resolve-specs':
+        rejectExtras({configDir: true, workspaceDir: true});
+        break;
+      case 'write-doc':
+        rejectExtras({configDir: true, workspaceDir: true, rootDir: true, files: true});
+        if (parsed.files.length !== 1 || !(parsed.rootDir || parsed.workspaceDir)) {
+          throw new CliError(2, '--write-doc requires one destination and --root or --workspace.');
+        }
+        break;
+      case 'check-doc':
+        rejectExtras({
+          configDir: true,
+          workspaceDir: true,
+          rootDir: true,
+          markdownlintConfig: true,
+          files: true,
+        });
+        if (parsed.files.length === 0) {
+          throw new CliError(2, '--check-doc requires at least one <file> argument.');
+        }
+        break;
+      case 'check-index':
+      case 'write-index':
+        rejectExtras({rootDir: true});
+        if (parsed.rootDir === null) {
+          throw new CliError(2, `--${parsed.mode} requires --root <dir>.`);
+        }
+        break;
+      default:
+        throw new CliError(2, `Unsupported mode: ${parsed.mode}`);
+    }
+  }
+
+  /**
+   * Dispatches a parsed CLI request.
+   * @param {ReturnType<CliRunner['parseArgs']>} parsed
+   * @returns {number}
+   */
+  dispatch(parsed) {
+    switch (parsed.mode) {
+      case 'help':
+        this.stdout(CliRunner.helpText());
+        return 0;
+
+      case 'version':
+        this.stdout(`${VERSION}\n`);
+        return 0;
+
+      case 'check-config': {
+        const panel = new ControlPanel({
+          configDir: parsed.configDir || undefined,
+          workspaceDir: parsed.workspaceDir,
+        });
+        const loaded = panel.load();
+        const policy = ControlPanel.markdownlintPolicy(loaded);
+        if (policy !== null) {
+          const validator = new DocumentValidator(this.validatorOptions);
+          validator.verifyMarkdownlintPolicy(policy);
+          validator.locateMarkdownlintBinary();
+        }
+        const suffix =
+          loaded.overridePath !== null
+            ? ` (with workspace override ${loaded.overridePath})`
+            : '';
+        this.stdout(`OK: Control Panel valid (${loaded.configDir})${suffix}\n`);
+        return 0;
+      }
+
+      case 'settings-get': {
+        const panel = new ControlPanel({
+          configDir: parsed.configDir || undefined,
+          workspaceDir: parsed.workspaceDir,
+        });
+        const loaded = panel.load();
+        const value = ControlPanel.getValue(loaded.settings, parsed.settingsKey);
+        if (value === null) {
+          this.stdout('null\n');
+        } else if (typeof value === 'string') {
+          this.stdout(`${value}\n`);
+        } else if (typeof value === 'number' || typeof value === 'boolean') {
+          this.stdout(`${String(value)}\n`);
+        } else {
+          this.stdout(`${JSON.stringify(value)}\n`);
+        }
+        return 0;
+      }
+
+      case 'resolve-specs': {
+        const panel = new ControlPanel({
+          configDir: parsed.configDir || undefined,
+          workspaceDir: parsed.workspaceDir,
+        });
+        const loaded = panel.load();
+        const resolved = SpecResolver.resolve(loaded);
+        this.stdout(`${JSON.stringify(resolved, null, 2)}\n`);
+        return 0;
+      }
+
+      case 'write-doc': {
+        const panel = new ControlPanel({configDir: parsed.configDir || undefined, workspaceDir: parsed.workspaceDir});
+        writeDocument(parsed, panel.load());
+        return 0;
+      }
+
+      case 'check-doc': {
+        let policyPath = null;
+        if (parsed.markdownlintConfig !== null) {
+          policyPath = path.resolve(parsed.markdownlintConfig);
+        } else {
+          const panel = new ControlPanel({
+            configDir: parsed.configDir || undefined,
+            workspaceDir: parsed.workspaceDir,
+          });
+          const loaded = panel.load();
+          policyPath = ControlPanel.markdownlintPolicy(loaded);
+        }
+
+        const validator = new DocumentValidator(this.validatorOptions);
+        const batch = validator.validateBatch(parsed.files, {
+          rootDir: parsed.rootDir,
+          markdownlintConfigPath: policyPath,
+        });
+
+        for (const res of batch.results) {
+          if (res.violations.length === 0) {
+            this.stdout(`OK: ${res.filePath}\n`);
+          } else {
+            this.stderr(`FAIL: ${res.filePath}\n`);
+            for (const msg of res.violations) {
+              this.stderr(`  - ${msg}\n`);
+            }
+          }
+        }
+
+        const summary = `Checked ${batch.results.length} document(s): ${batch.hasViolations ? 'fail' : 'pass'} (markdownlint: ${batch.markdownlintStatus})\n`;
+        if (batch.hasViolations) {
+          this.stderr(summary);
+          return 1;
+        }
+        this.stdout(summary);
+        return 0;
+      }
+
+      case 'check-index': {
+        const manager = new CatalogManager(new DocumentValidator(this.validatorOptions));
+        const res = manager.checkIndex(parsed.rootDir);
+        this.stdout(`${res.count} document(s) verified\n`);
+        return 0;
+      }
+
+      case 'write-index': {
+        const manager = new CatalogManager(new DocumentValidator(this.validatorOptions));
+        const res = manager.writeIndex(parsed.rootDir);
+        this.stdout(`${res.count} document(s) indexed\n`);
+        return 0;
+      }
+
+      default:
+        throw new CliError(2, `Unsupported mode: ${parsed.mode}`);
+    }
+  }
+}
+
+/**
+ * Checks whether this ESM module was invoked directly as the Node process entry.
+ * @returns {boolean}
+ */
+function isDirectEntrypoint() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(SCRIPT_FILE);
+  } catch {
+    return path.resolve(process.argv[1]) === SCRIPT_FILE;
+  }
+}
+
+if (isDirectEntrypoint()) {
+  const runner = new CliRunner();
+  process.exitCode = runner.run(process.argv.slice(2));
+}
