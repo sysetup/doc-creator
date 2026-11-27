@@ -25,7 +25,7 @@ The package implements the two-layer architecture specified in [instructions/cre
 
 - **Layer 1 (Document Generator):** Lives inside `doc-creator/` and owns the specification-agnostic authoring SOP, specification-catalog adapter contract, Control Panel configuration standard, universal GitHub Flavored Markdown (GFM) hygiene rules, and CLI verification and atomic-write tooling.
 - **Layer 2 (External sibling resources):** Consists of the configured read-only specification library (`specifications.root`), an optional read-only operational catalog (`output.operations_catalog`), and an optional writable staging tree (`output.staging_root`). Layer 1 binds to these resources strictly through `config/settings.yaml`.
-- **Dual Control Panel separation:** Documentary generator defaults, adapter pointers, output/validator settings, and opt-in visual branding (`brand.*`) belong in Layer 1 (`config/settings.yaml`, instantiated from `config/settings.example.yaml`). Software-development and skill-attribution settings stay outside Layer 1.
+- **Unified Control Panel:** Documentary defaults, developer attribution (`developer.*`), language tie-break preferences (`language_preferences.*`), adapter pointers, output/validator settings, and opt-in visual branding (`brand.*`) live in `config/settings.yaml` (instantiated from `config/settings.example.yaml`), alongside optional untracked local license templates under `config/licenses/`.
 - **Override precedence:** Effective configuration resolves deterministically in strict order `Task > Workspace override > Control Panel`, where an optional sparse workspace override lives at `<workspace>/.agents/doc-creator/config/settings.yaml`.
 
 ## Repository layout
@@ -54,7 +54,7 @@ The package implements the two-layer architecture specified in [instructions/cre
    chmod 0600 config/settings.yaml
    ```
 
-1. Edit `config/settings.yaml` to set your organization, maintainer, host metadata, and sibling directory paths (`specifications.root`, `output.operations_catalog`, `output.staging_root`). Keep `validators.markdownlint_config: null` unless you supply a local policy file and have `markdownlint-cli2` available.
+1. Edit `config/settings.yaml` to set your organization, maintainer, developer attribution, language tie-break preferences, host metadata, and sibling directory paths (`specifications.root`, `output.operations_catalog`, `output.staging_root`). Keep `validators.markdownlint_config: null` unless you supply a local policy file and have `markdownlint-cli2` available.
 1. Verify the CLI version and validate your Control Panel configuration:
 
    ```bash

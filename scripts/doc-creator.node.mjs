@@ -41,6 +41,12 @@ const LAYER1_SCHEMA = Object.freeze({
     tagline: 'string',
     website: 'string',
   }),
+  developer: Object.freeze({
+    author: 'string',
+    license: 'string',
+    organization: 'string',
+    role: 'string',
+  }),
   document: Object.freeze({
     classification: 'string',
     date_format: 'string',
@@ -51,6 +57,10 @@ const LAYER1_SCHEMA = Object.freeze({
   host: Object.freeze({
     alias: 'string',
     timezone: 'string',
+  }),
+  language_preferences: Object.freeze({
+    installable_program: 'string_array',
+    operational_script: 'string_array',
   }),
   maintainer: Object.freeze({
     actor: 'string',
@@ -542,6 +552,7 @@ export class StrictYamlParser {
       }
 
       if (this.isBlockScalarHeader(trimmedAfter, lineNo)) {
+        if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
         this.index += 1;
         items.push(this.parseBlockScalar(trimmedAfter, seqIndent, lineNo));
         continue;
@@ -1337,8 +1348,8 @@ export class StrictYamlParser {
 }
 
 /**
- * Loads, validates, merges, and queries the Layer-1 Control Panel and optional
- * sparse workspace overrides under Option C boundaries.
+ * Loads, validates, merges, and queries the unified Control Panel and optional
+ * sparse workspace overrides.
  */
 export class ControlPanel {
   /**
@@ -1473,7 +1484,7 @@ export class ControlPanel {
 
   /**
    * Validates either a full Control Panel mapping or a sparse override mapping
-   * against the strict Option C Layer-1 schema.
+   * against the strict closed Control Panel schema.
    * @param {unknown} data
    * @param {boolean} sparse
    * @param {string} prefix
@@ -1496,7 +1507,7 @@ export class ControlPanel {
     for (const key of keys) {
       const fullKey = prefix ? `${prefix}.${key}` : key;
       if (!Object.hasOwn(schema, key)) {
-        violations.push(`Unknown key not permitted in Layer-1 Control Panel: ${fullKey}`);
+        violations.push(`Unknown key not permitted in Control Panel: ${fullKey}`);
         continue;
       }
       const rule = schema[key];
@@ -1557,6 +1568,18 @@ export class ControlPanel {
       case 'octal_mode':
         if (typeof value !== 'string' || !OCTAL_MODE_RE.test(value)) {
           return `${keyPath} must be 0600 or 0640.`;
+        }
+        return null;
+      case 'string_array':
+        if (
+          !Array.isArray(value) ||
+          value.length === 0 ||
+          value.some((item) => typeof item !== 'string' || item.trim().length === 0)
+        ) {
+          return `${keyPath} must be a non-empty array of non-empty strings.`;
+        }
+        if (value.some((item) => HOME_PATH_RE.test(item) || /\/(?:home|root)\//.test(item))) {
+          return `${keyPath} contains a prohibited home path.`;
         }
         return null;
       default:

@@ -3,6 +3,11 @@
   "ascii": "  ___   ___   ___\n |   \\ / _ \\ / __|\n | |) | (_) | (__\n |___/ \\___/ \\___|"
   "tagline": "> Documentation engineering."
   "website": "example.org"
+"developer":
+  "author": "Developer Name"
+  "license": "MIT"
+  "organization": "Example Organization"
+  "role": "Software Developer"
 "document":
   "classification": "Internal"
   "date_format": "YYYY-MM-DD"
@@ -12,6 +17,13 @@
 "host":
   "alias": "documentation-host"
   "timezone": "UTC"
+"language_preferences":
+  "installable_program":
+    - "Rust"
+    - "C++"
+  "operational_script":
+    - "Bash"
+    - "Python"
 "maintainer":
   "actor": "maintainer"
   "id": "DOC-001"
