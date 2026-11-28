@@ -5,7 +5,7 @@ Contributions to `doc-creator` must preserve its standalone Layer 1 design, zero
 ## Engineering standards
 
 - **Zero external runtime dependencies:** Keep [scripts/doc-creator.node.mjs](scripts/doc-creator.node.mjs) pure Node.js ESM using built-in `node:*` modules only. Do not add external runtime packages, lockfiles, or `node_modules/` to the repository.
-- **Strict YAML 1.2 template:** Keep [config/settings.example.yaml](config/settings.example.yaml) strictly compliant with `CPS-001`–`CPS-005` in [instructions/creator-control-panel-standard.md](instructions/creator-control-panel-standard.md): leading `---`, UTF-8 without BOM, LF line endings, 2-space indentation, double-quoted keys and string scalars, strict lexical key ordering, neutral placeholder values only, and zero secrets or hardcoded user paths.
+- **Declarative settings template:** Keep [config/settings.example.md](config/settings.example.md) compliant with `CPS-001`–`CPS-005` in [instructions/creator-control-panel-standard.md](instructions/creator-control-panel-standard.md): valid UTF-8 without BOM, LF line endings, neutral placeholder values only, and zero secrets or hardcoded user paths.
 - **GFM hygiene and verification:** Ensure every governing instruction under `instructions/` conforms to the universal GFM rules in [instructions/creator-document-authoring-procedure.md](instructions/creator-document-authoring-procedure.md) and passes `node scripts/doc-creator.node.mjs --check-doc`. Public root Markdown files (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`) omit YAML frontmatter and follow standard GFM conventions.
 - **First-party versioning:** First-party releases use semantic versioning starting at `1.0.0` (`0.x` identifiers are reserved and must not be used). Keep the version in `scripts/doc-creator.node.mjs` and [CHANGELOG.md](CHANGELOG.md) synchronized when releasing changes.
 - **Specification-library decoupling:** Never hardcode concrete specification counts, fixed sibling repository names, or personal domain taxonomies inside core scripts or the specification-agnostic authoring procedure.
@@ -14,7 +14,7 @@ Contributions to `doc-creator` must preserve its standalone Layer 1 design, zero
 
 Keep the repository strictly limited to generic, production-ready generator code, governing instructions, neutral templates, and public community files. Do not commit any of the following (excluded via `.gitignore`):
 
-- Active local configuration (`config/settings.yaml`) or any organization-specific or personal host values.
+- Active local configuration (`config/settings.md`) or any organization-specific or personal host values.
 - Local linter configuration files (`config/markdownlint*.jsonc`).
 - Custom specification adapters or local overlays (`instructions/custom-*.md`).
 - Development test suites, scratch directories (`.agent-tmp/`), or temporary build artifacts.
@@ -23,7 +23,7 @@ Keep the repository strictly limited to generic, production-ready generator code
 
 Before opening a pull request, run these checks against your modified tree:
 
-1. Validate `config/settings.example.yaml` by copying it into a temporary `0700` directory with mode `0600` and running:
+1. Validate `config/settings.example.md` by copying it into a temporary non-group/world-writable directory as `settings.md` and running:
 
    ```bash
    node scripts/doc-creator.node.mjs --check-config --config-dir <temp-config-dir>

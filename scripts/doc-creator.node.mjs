@@ -1,16 +1,15 @@
 /**
- * Layer-1 document generator CLI for Control Panel validation, specification
- * resolution, Option 2A Markdown validation, and generic RFC 4180 catalog
- * management.
+ * Layer-1 document generator CLI for declarative configuration checks,
+ * specification resolution, Option 2A Markdown validation, atomic document
+ * output, and generic RFC 4180 catalog management.
  *
  * Usage:
  *   node doc-creator.node.mjs --help
  *   node doc-creator.node.mjs --version
- *   node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>]
- *   node doc-creator.node.mjs --settings-get <dot.path> [--config-dir <dir>] [--workspace <dir>]
- *   node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>]
+ *   node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
+ *   node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]
  *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
- *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--revise] [--exception <record>]
+ *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]
  *   node doc-creator.node.mjs --check-index --root <dir>
  *   node doc-creator.node.mjs --write-index --root <dir>
  */
@@ -35,57 +34,14 @@ const SCRIPT_DIR = path.dirname(SCRIPT_FILE);
 const DEFAULT_CONFIG_DIR = path.resolve(SCRIPT_DIR, '../config');
 const UTF8_DECODER = new TextDecoder('utf-8', {fatal: true});
 
-const LAYER1_SCHEMA = Object.freeze({
-  brand: Object.freeze({
-    ascii: 'string',
-    tagline: 'string',
-    website: 'string',
-  }),
-  developer: Object.freeze({
-    author: 'string',
-    license: 'string',
-    organization: 'string',
-    role: 'string',
-  }),
-  document: Object.freeze({
-    classification: 'string',
-    date_format: 'string',
-    id_prefix: 'string',
-    review_cycle_months: 'positive_int',
-    timestamp_format: 'string',
-  }),
-  host: Object.freeze({
-    alias: 'string',
-    timezone: 'string',
-  }),
-  language_preferences: Object.freeze({
-    installable_program: 'string_array',
-    operational_script: 'string_array',
-  }),
-  maintainer: Object.freeze({
-    actor: 'string',
-    id: 'string',
-    name: 'string',
-    role: 'string',
-  }),
-  organization: 'string',
-  output: Object.freeze({
-    file_mode: 'octal_mode',
-    operations_catalog: 'nullable_string',
-    staging_root: 'nullable_string',
-  }),
-  specifications: Object.freeze({
-    adapter: 'string',
-    catalog: 'string',
-    root: 'string',
-  }),
-  validators: Object.freeze({
-    markdownlint_config: 'nullable_string',
-  }),
-});
+const DEFAULT_SPECS_ROOT = '../doc-specs';
+const DEFAULT_SPECS_ADAPTER = 'instructions/creator-doc-specs-instruction.md';
+const DEFAULT_SPECS_CATALOG = 'INDEX.csv';
+const DEFAULT_OUTPUT_MODE = '0600';
+const DEFAULT_AUTHORITY_ROLE = 'Documentation Authority';
+const DEFAULT_REVIEW_CYCLE_MONTHS = 12;
 
 const OCTAL_MODE_RE = /^06[04]0$/;
-const DOT_PATH_RE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const DIR_SEGMENT_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
 const DOC_BASENAME_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,3}\.md$/;
 const TOPIC_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -205,6 +161,25 @@ function assertRealFile(filePath, label) {
     throw new CliError(2, `${label} must be a regular file: ${resolved}`);
   }
   return resolved;
+}
+
+/**
+ * Verifies a path is not group- or world-writable (`mode & 0o022 === 0`).
+ * @param {string} targetPath
+ * @param {string} label
+ */
+function assertNoGroupWorldWrite(targetPath, label) {
+  const resolved = path.resolve(targetPath);
+  const st = lstatOrNull(resolved);
+  if (st === null) {
+    throw new CliError(2, `${label} does not exist: ${resolved}`);
+  }
+  if ((st.mode & 0o022) !== 0) {
+    throw new CliError(
+      2,
+      `${label} must not be group- or world-writable: ${resolved}`,
+    );
+  }
 }
 
 /**
@@ -1348,8 +1323,9 @@ export class StrictYamlParser {
 }
 
 /**
- * Loads, validates, merges, and queries the unified Control Panel and optional
- * sparse workspace overrides.
+ * Loads and validates the declarative Markdown settings file (`config/settings.md`),
+ * optional workspace override, optional local license templates, and optional
+ * `markdownlint.jsonc` policy without following symlinks or allowing group/world write.
  */
 export class ControlPanel {
   /**
@@ -1364,237 +1340,157 @@ export class ControlPanel {
   }
 
   /**
-   * Loads and validates the base Control Panel plus optional workspace override.
+   * Loads and validates `config/settings.md` plus optional workspace override.
    * @returns {{
-   *   settings: Record<string, unknown>,
+   *   settingsPath: string,
    *   authorityRole: string,
+   *   reviewCycleMonths: number,
    *   configDir: string,
    *   docCreatorRoot: string,
    *   workspaceRoot: string | null,
    *   overridePath: string | null,
    *   overrideDocCreatorRoot: string | null,
-   *   sources: Map<string, 'base' | 'workspace'>,
+   *   markdownlintPath: string | null,
    * }}
    */
   load() {
     const resolvedConfigDir = assertRealDirectory(this.configDir, 'Config directory');
     assertNoSymlinkFromCommonAncestor(path.parse(resolvedConfigDir).root, resolvedConfigDir, 'Control Panel');
+    assertNoGroupWorldWrite(resolvedConfigDir, 'Config directory');
+
     const baseFile = assertContainedNoSymlink(
       resolvedConfigDir,
-      path.join(resolvedConfigDir, 'settings.yaml'),
-      'Control Panel settings.yaml',
+      path.join(resolvedConfigDir, 'settings.md'),
+      'Declarative settings.md',
     );
-    assertRealFile(baseFile, 'Control Panel settings.yaml');
+    assertRealFile(baseFile, 'Declarative settings.md');
+    const baseText = this.readAndValidateSettingsMarkdown(baseFile, 'Declarative settings.md');
+    const baseMeta = ControlPanel.extractMetadata(baseText);
 
-    const baseData = this.readAndParseYamlFile(baseFile, 'Control Panel settings.yaml');
-    const baseViolations = ControlPanel.validateMapping(baseData, false, '');
-    if (baseViolations.length > 0) {
-      throw new CliError(
-        1,
-        `Control Panel schema validation failed (${baseFile}):`,
-        baseViolations,
-      );
-    }
-
-    const merged = structuredClone(baseData);
-    const sources = new Map();
-    this.recordLeafSources(merged, '', 'base', sources);
+    this.validateOptionalLicensesDir(resolvedConfigDir);
 
     let resolvedWorkspace = null;
     let overridePath = null;
     let overrideDocCreatorRoot = null;
+    let reviewCycleMonths = baseMeta.reviewCycleMonths ?? DEFAULT_REVIEW_CYCLE_MONTHS;
 
     if (this.workspaceDir !== null) {
       resolvedWorkspace = assertRealDirectory(this.workspaceDir, 'Workspace directory');
       assertNoSymlinkFromCommonAncestor(path.parse(resolvedWorkspace).root, resolvedWorkspace, 'Workspace');
-      overridePath = this.locateWorkspaceOverride(resolvedWorkspace);
+      const wsDocCreatorDir = path.join(resolvedWorkspace, '.agents', 'doc-creator');
+      const wsDirSt = lstatOrNull(wsDocCreatorDir);
+      if (wsDirSt !== null) {
+        if (wsDirSt.isSymbolicLink()) {
+          throw new CliError(2, `Workspace doc-creator directory traverses a symlink at ${wsDocCreatorDir}`);
+        }
+        if (wsDirSt.isDirectory()) {
+          overrideDocCreatorRoot = wsDocCreatorDir;
+        }
+      }
+      overridePath = this.locateWorkspaceFile(resolvedWorkspace, ['.agents', 'doc-creator', 'config', 'settings.md'], 'Workspace override');
       if (overridePath !== null && fs.realpathSync(overridePath) === fs.realpathSync(baseFile)) {
         overridePath = null;
       }
       if (overridePath !== null) {
-        overrideDocCreatorRoot = path.join(resolvedWorkspace, '.agents', 'doc-creator');
-        const overrideData = this.readAndParseYamlFile(
+        assertNoGroupWorldWrite(path.dirname(overridePath), 'Workspace config directory');
+        const overrideText = this.readAndValidateSettingsMarkdown(
           overridePath,
-          'Workspace override settings.yaml',
+          'Workspace override settings.md',
         );
-        const overrideViolations = ControlPanel.validateMapping(overrideData, true, '');
-        if (overrideViolations.length > 0) {
-          throw new CliError(
-            1,
-            `Workspace override validation failed (${overridePath}):`,
-            overrideViolations,
-          );
+        const overrideMeta = ControlPanel.extractMetadata(overrideText);
+        if (overrideMeta.reviewCycleMonths !== null) {
+          reviewCycleMonths = overrideMeta.reviewCycleMonths;
         }
-        this.mergeSparseOverride(merged, overrideData, '', sources);
       }
     }
 
-    const finalViolations = ControlPanel.validateMapping(merged, false, '');
-    if (finalViolations.length > 0) {
-      throw new CliError(
-        1,
-        'Resolved Control Panel schema validation failed:',
-        finalViolations,
-      );
-    }
+    const markdownlintPath = this.locateDefaultMarkdownlintPolicy(resolvedConfigDir, resolvedWorkspace);
 
     return {
-      settings: merged,
-      authorityRole: baseData.maintainer.role,
+      settingsPath: baseFile,
+      authorityRole: baseMeta.authorityRole ?? DEFAULT_AUTHORITY_ROLE,
+      reviewCycleMonths,
       configDir: resolvedConfigDir,
       docCreatorRoot: path.dirname(resolvedConfigDir),
       workspaceRoot: resolvedWorkspace,
       overridePath,
       overrideDocCreatorRoot,
-      sources,
+      markdownlintPath,
     };
   }
 
-  /** Resolves the optional validator policy against its owning settings layer. */
+  /**
+   * Returns the resolved optional `markdownlint.jsonc` policy path or `null`.
+   * @param {ReturnType<ControlPanel['load']>} loaded
+   * @returns {string | null}
+   */
   static markdownlintPolicy(loaded) {
-    const policy = loaded.settings.validators.markdownlint_config;
-    if (policy === null) return null;
-    const owner = loaded.sources.get('validators.markdownlint_config') === 'workspace'
-      ? loaded.overrideDocCreatorRoot : loaded.docCreatorRoot;
-    const resolved = path.resolve(owner, policy);
-    assertNoSymlinkFromCommonAncestor(path.parse(resolved).root, resolved, 'Markdownlint config');
-    return resolved;
+    return loaded.markdownlintPath;
   }
 
   /**
-   * Resolves a dot-delimited setting path from validated settings.
-   * @param {Record<string, unknown>} settings
-   * @param {string} dotPath
-   * @returns {unknown}
+   * Extracts `maintainer.role` and `document.review_cycle_months` from declarative
+   * Markdown table rows when present.
+   * @param {string} text
+   * @returns {{authorityRole: string | null, reviewCycleMonths: number | null}}
    */
-  static getValue(settings, dotPath) {
-    if (!DOT_PATH_RE.test(dotPath)) {
-      throw new CliError(2, `Invalid setting path syntax: "${dotPath}"`);
-    }
-    const parts = dotPath.split('.');
-    let current = settings;
-    for (const part of parts) {
-      if (!isPlainObject(current) || !Object.hasOwn(current, part)) {
-        throw new CliError(1, `Setting not found: ${dotPath}`);
+  static extractMetadata(text) {
+    let authorityRole = null;
+    let reviewCycleMonths = null;
+    for (const line of text.split('\n')) {
+      const match = /^\|\s*`?([a-z][a-z0-9_.]*)`?\s*\|\s*`?([^`|]+?)`?\s*\|$/.exec(line.trim());
+      if (!match) continue;
+      const key = match[1].trim();
+      const value = match[2].trim();
+      if (key === 'maintainer.role' && value.length > 0) {
+        authorityRole = value;
+      } else if (key === 'document.review_cycle_months' && /^[1-9][0-9]*$/.test(value)) {
+        const parsed = Number.parseInt(value, 10);
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          reviewCycleMonths = parsed;
+        }
       }
-      current = current[part];
     }
-    return current;
+    return {authorityRole, reviewCycleMonths};
   }
 
   /**
-   * Validates either a full Control Panel mapping or a sparse override mapping
-   * against the strict closed Control Panel schema.
-   * @param {unknown} data
-   * @param {boolean} sparse
-   * @param {string} prefix
-   * @param {Record<string, unknown>} [schema]
-   * @returns {string[]}
+   * Validates optional `config/licenses/` entries without following symlinks.
+   * @param {string} resolvedConfigDir
    */
-  static validateMapping(data, sparse, prefix, schema = LAYER1_SCHEMA) {
-    const violations = [];
-    if (!isPlainObject(data)) {
-      violations.push(
-        `${prefix || '<root>'} must be a YAML mapping object.`,
-      );
-      return violations;
+  validateOptionalLicensesDir(resolvedConfigDir) {
+    const licensesDir = path.join(resolvedConfigDir, 'licenses');
+    const st = lstatOrNull(licensesDir);
+    if (st === null) return;
+    if (st.isSymbolicLink()) {
+      throw new CliError(2, `Licenses directory must not be a symlink: ${licensesDir}`);
     }
-
-    const keys = Object.keys(data);
-    if (keys.some((key, i) => i > 0 && key <= keys[i - 1])) {
-      violations.push(`Settings keys in ${prefix || '<root>'} must be in lexical order.`);
+    if (!st.isDirectory()) {
+      throw new CliError(2, `Licenses path must be a directory: ${licensesDir}`);
     }
-    for (const key of keys) {
-      const fullKey = prefix ? `${prefix}.${key}` : key;
-      if (!Object.hasOwn(schema, key)) {
-        violations.push(`Unknown key not permitted in Control Panel: ${fullKey}`);
-        continue;
+    assertNoGroupWorldWrite(licensesDir, 'Licenses directory');
+    for (const entry of fs.readdirSync(licensesDir)) {
+      const entryPath = path.join(licensesDir, entry);
+      const entrySt = lstatOrNull(entryPath);
+      if (entrySt === null) continue;
+      if (entrySt.isSymbolicLink()) {
+        throw new CliError(2, `License template must not be a symlink: ${entryPath}`);
       }
-      const rule = schema[key];
-      const val = data[key];
-      if (typeof rule === 'string') {
-        const err = ControlPanel.validateLeafValue(fullKey, val, rule);
-        if (err !== null) {
-          violations.push(err);
-        }
-      } else {
-        violations.push(
-          ...ControlPanel.validateMapping(val, sparse, fullKey, rule),
-        );
+      if (!entrySt.isFile()) {
+        throw new CliError(2, `License template must be a regular file: ${entryPath}`);
       }
-    }
-
-    if (!sparse) {
-      for (const reqKey of Object.keys(schema)) {
-        if (!Object.hasOwn(data, reqKey)) {
-          const fullKey = prefix ? `${prefix}.${reqKey}` : reqKey;
-          violations.push(`Missing required key: ${fullKey}`);
-        }
-      }
-    }
-    return violations;
-  }
-
-  /**
-   * Validates one schema leaf value.
-   * @param {string} keyPath
-   * @param {unknown} value
-   * @param {string} rule
-   * @returns {string | null}
-   */
-  static validateLeafValue(keyPath, value, rule) {
-    if (typeof value === 'string' && (HOME_PATH_RE.test(value) || /\/(?:home|root)\//.test(value))) {
-      return `${keyPath} contains a prohibited home path.`;
-    }
-    switch (rule) {
-      case 'string':
-        if (typeof value !== 'string' || value.trim().length === 0) {
-          return `${keyPath} must be a non-empty string.`;
-        }
-        return null;
-      case 'nullable_string':
-        if (value === null) {
-          return null;
-        }
-        if (typeof value !== 'string' || value.trim().length === 0) {
-          return `${keyPath} must be null or a non-empty string.`;
-        }
-        return null;
-      case 'positive_int':
-        if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-          return `${keyPath} must be a positive integer.`;
-        }
-        return null;
-      case 'octal_mode':
-        if (typeof value !== 'string' || !OCTAL_MODE_RE.test(value)) {
-          return `${keyPath} must be 0600 or 0640.`;
-        }
-        return null;
-      case 'string_array':
-        if (
-          !Array.isArray(value) ||
-          value.length === 0 ||
-          value.some((item) => typeof item !== 'string' || item.trim().length === 0)
-        ) {
-          return `${keyPath} must be a non-empty array of non-empty strings.`;
-        }
-        if (value.some((item) => HOME_PATH_RE.test(item) || /\/(?:home|root)\//.test(item))) {
-          return `${keyPath} contains a prohibited home path.`;
-        }
-        return null;
-      default:
-        return `${keyPath} has unrecognized schema rule "${rule}".`;
+      assertNoGroupWorldWrite(entryPath, `License template ${entry}`);
     }
   }
 
   /**
-   * Locates `<workspace>/.agents/doc-creator/config/settings.yaml` without
-   * following symlinks; returns `null` when absent.
+   * Locates a workspace-scoped file without following symlinks; returns `null` when absent.
    * @param {string} workspaceRoot
+   * @param {string[]} segments
+   * @param {string} label
    * @returns {string | null}
    */
-  locateWorkspaceOverride(workspaceRoot) {
-    const segments = ['.agents', 'doc-creator', 'config', 'settings.yaml'];
+  locateWorkspaceFile(workspaceRoot, segments, label) {
     let cur = workspaceRoot;
     for (let i = 0; i < segments.length; i += 1) {
       cur = path.join(cur, segments[i]);
@@ -1603,30 +1499,61 @@ export class ControlPanel {
         return null;
       }
       if (st.isSymbolicLink()) {
-        throw new CliError(2, `Workspace override traverses a symlink at ${cur}`);
+        throw new CliError(2, `${label} traverses a symlink at ${cur}`);
       }
       const isLast = i === segments.length - 1;
       if (isLast && !st.isFile()) {
-        throw new CliError(2, `Workspace override must be a regular file: ${cur}`);
+        throw new CliError(2, `${label} must be a regular file: ${cur}`);
       }
       if (!isLast && !st.isDirectory()) {
-        throw new CliError(2, `Workspace override parent must be a directory: ${cur}`);
+        throw new CliError(2, `${label} parent must be a directory: ${cur}`);
       }
     }
     return cur;
   }
 
   /**
-   * Reads a regular YAML file enforcing size and UTF-8 bounds and parses it.
+   * Locates an optional `markdownlint.jsonc` policy by convention (workspace override first,
+   * then base `config/markdownlint.jsonc`), rejecting symlinks.
+   * @param {string} resolvedConfigDir
+   * @param {string | null} resolvedWorkspace
+   * @returns {string | null}
+   */
+  locateDefaultMarkdownlintPolicy(resolvedConfigDir, resolvedWorkspace) {
+    if (resolvedWorkspace !== null) {
+      const wsPolicy = this.locateWorkspaceFile(
+        resolvedWorkspace,
+        ['.agents', 'doc-creator', 'config', 'markdownlint.jsonc'],
+        'Workspace markdownlint config',
+      );
+      if (wsPolicy !== null) {
+        return wsPolicy;
+      }
+    }
+    const basePolicy = path.join(resolvedConfigDir, 'markdownlint.jsonc');
+    const st = lstatOrNull(basePolicy);
+    if (st === null) {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      throw new CliError(2, `Markdownlint config must not be a symlink: ${basePolicy}`);
+    }
+    if (!st.isFile()) {
+      throw new CliError(2, `Markdownlint config must be a regular file: ${basePolicy}`);
+    }
+    return basePolicy;
+  }
+
+  /**
+   * Reads and validates a declarative `settings.md` file enforcing permissions, size,
+   * UTF-8 LF hygiene, and absence of prohibited user-home literals.
    * @param {string} filePath
    * @param {string} label
-   * @returns {unknown}
+   * @returns {string}
    */
-  readAndParseYamlFile(filePath, label) {
-    if ((fs.lstatSync(path.dirname(filePath)).mode & 0o7777) !== 0o700 ||
-        (fs.lstatSync(filePath).mode & 0o7777) !== 0o600) {
-      throw new CliError(2, `${label} requires directory mode 0700 and file mode 0600.`);
-    }
+  readAndValidateSettingsMarkdown(filePath, label) {
+    assertNoGroupWorldWrite(path.dirname(filePath), `${label} directory`);
+    assertNoGroupWorldWrite(filePath, label);
     let buf;
     try {
       buf = fs.readFileSync(filePath);
@@ -1640,96 +1567,53 @@ export class ControlPanel {
     if (buf.length > MAX_FILE_BYTES) {
       throw new CliError(1, `${label} exceeds ${MAX_FILE_BYTES} bytes: ${filePath}`);
     }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      throw new CliError(1, `${label} must not contain a UTF-8 BOM: ${filePath}`);
+    }
+    if (buf.includes(0x00)) {
+      throw new CliError(1, `${label} must not contain NUL bytes: ${filePath}`);
+    }
     let text;
     try {
       text = UTF8_DECODER.decode(buf);
     } catch {
       throw new CliError(1, `${label} is not valid UTF-8: ${filePath}`);
     }
-    try {
-      if (buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) throw new Error('Unexpected BOM.');
-      if (HOME_PATH_RE.test(text) || /\/(?:home|root)\//.test(text)) throw new Error('Home paths are prohibited.');
-      return StrictYamlParser.parse(text, {controlPanel: true});
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new CliError(1, `${label} YAML parse error (${filePath}): ${reason}`);
+    if (text.includes('\r')) {
+      throw new CliError(1, `${label} must use LF line endings only: ${filePath}`);
     }
-  }
-
-  /**
-   * Records owning source (`base` or `workspace`) for every leaf key.
-   * @param {Record<string, unknown>} obj
-   * @param {string} prefix
-   * @param {'base' | 'workspace'} source
-   * @param {Map<string, 'base' | 'workspace'>} sources
-   */
-  recordLeafSources(obj, prefix, source, sources) {
-    for (const key of Object.keys(obj)) {
-      const fullKey = prefix ? `${prefix}.${key}` : key;
-      const val = obj[key];
-      if (isPlainObject(val)) {
-        this.recordLeafSources(val, fullKey, source, sources);
-      } else {
-        sources.set(fullKey, source);
-      }
+    if (HOME_PATH_RE.test(text) || /\/(?:home|root)\//.test(text)) {
+      throw new CliError(1, `${label} contains prohibited home paths: ${filePath}`);
     }
-  }
-
-  /**
-   * Recursively merges validated sparse override keys into target settings.
-   * @param {Record<string, unknown>} target
-   * @param {Record<string, unknown>} override
-   * @param {string} prefix
-   * @param {Map<string, 'base' | 'workspace'>} sources
-   */
-  mergeSparseOverride(target, override, prefix, sources) {
-    for (const key of Object.keys(override)) {
-      const fullKey = prefix ? `${prefix}.${key}` : key;
-      const val = override[key];
-      if (isPlainObject(val) && isPlainObject(target[key])) {
-        this.mergeSparseOverride(target[key], val, fullKey, sources);
-      } else {
-        setOwnProperty(target, key, val);
-        sources.set(fullKey, 'workspace');
-      }
-    }
+    return text;
   }
 }
 
 /**
- * Resolves configured `specifications.{root,adapter,catalog}` targets safely
- * with fail-closed containment and symlink rejection.
+ * Resolves specification `{root, adapter, catalog}` targets from sibling
+ * conventions or explicit CLI flags with fail-closed containment and symlink rejection.
  */
 export class SpecResolver {
   /**
-   * Resolves and verifies `{root, adapter, catalog}` from a loaded ControlPanel.
+   * Resolves and verifies `{root, adapter, catalog}` from a loaded ControlPanel
+   * and optional CLI overrides.
    * @param {ReturnType<ControlPanel['load']>} loadedConfig
+   * @param {{specsRoot?: string | null, specsAdapter?: string | null, specsCatalog?: string | null}} [overrides]
    * @returns {{root: string, adapter: string, catalog: string}}
    */
-  static resolve(loadedConfig) {
-    const specs = loadedConfig.settings.specifications;
-    const rootOwner =
-      loadedConfig.sources.get('specifications.root') === 'workspace' &&
-      loadedConfig.overrideDocCreatorRoot !== null
-        ? loadedConfig.overrideDocCreatorRoot
-        : loadedConfig.docCreatorRoot;
-    const adapterOwner =
-      loadedConfig.sources.get('specifications.adapter') === 'workspace' &&
-      loadedConfig.overrideDocCreatorRoot !== null
-        ? loadedConfig.overrideDocCreatorRoot
+  static resolve(loadedConfig, overrides = {}) {
+    const ownerBase =
+      loadedConfig.workspaceRoot !== null &&
+      (overrides.specsRoot || overrides.specsAdapter)
+        ? loadedConfig.workspaceRoot
         : loadedConfig.docCreatorRoot;
 
-    const rootRaw = specs.root;
+    const rootRaw = overrides.specsRoot || DEFAULT_SPECS_ROOT;
+    const rootOwner = overrides.specsRoot ? ownerBase : loadedConfig.docCreatorRoot;
     let resolvedRoot;
     if (path.isAbsolute(rootRaw)) {
       resolvedRoot = path.resolve(rootRaw);
-      const parentSt = lstatOrNull(path.dirname(resolvedRoot));
-      if (parentSt !== null && parentSt.isSymbolicLink()) {
-        throw new CliError(
-          2,
-          `specifications.root parent must not be a symlink: ${path.dirname(resolvedRoot)}`,
-        );
-      }
+      assertNoSymlinkFromCommonAncestor(path.parse(resolvedRoot).root, resolvedRoot, 'specifications.root');
       assertRealDirectory(resolvedRoot, 'specifications.root');
     } else {
       resolvedRoot = path.resolve(rootOwner, rootRaw);
@@ -1737,17 +1621,12 @@ export class SpecResolver {
       assertRealDirectory(resolvedRoot, 'specifications.root');
     }
 
-    const adapterRaw = specs.adapter;
+    const adapterRaw = overrides.specsAdapter || DEFAULT_SPECS_ADAPTER;
+    const adapterOwner = overrides.specsAdapter ? ownerBase : loadedConfig.docCreatorRoot;
     let resolvedAdapter;
     if (path.isAbsolute(adapterRaw)) {
       resolvedAdapter = path.resolve(adapterRaw);
-      const parentSt = lstatOrNull(path.dirname(resolvedAdapter));
-      if (parentSt !== null && parentSt.isSymbolicLink()) {
-        throw new CliError(
-          2,
-          `specifications.adapter parent must not be a symlink: ${path.dirname(resolvedAdapter)}`,
-        );
-      }
+      assertNoSymlinkFromCommonAncestor(path.parse(resolvedAdapter).root, resolvedAdapter, 'specifications.adapter');
       assertRealFile(resolvedAdapter, 'specifications.adapter');
     } else {
       resolvedAdapter = path.resolve(adapterOwner, adapterRaw);
@@ -1759,7 +1638,7 @@ export class SpecResolver {
       assertRealFile(resolvedAdapter, 'specifications.adapter');
     }
 
-    const catalogRaw = specs.catalog;
+    const catalogRaw = overrides.specsCatalog || DEFAULT_SPECS_CATALOG;
     if (path.isAbsolute(catalogRaw)) {
       throw new CliError(
         2,
@@ -3175,7 +3054,7 @@ function verifyModeException(loaded, record, destination) {
   const limit = new Date(issued);
   const day = limit.getUTCDate();
   limit.setUTCDate(1);
-  limit.setUTCMonth(limit.getUTCMonth() + loaded.settings.document.review_cycle_months);
+  limit.setUTCMonth(limit.getUTCMonth() + loaded.reviewCycleMonths);
   const last = new Date(limit);
   last.setUTCMonth(last.getUTCMonth() + 1, 0);
   limit.setUTCDate(Math.min(day, last.getUTCDate()));
@@ -3214,7 +3093,8 @@ function writeDocument(parsed, loaded) {
   const existing = parsed.revise ? fs.lstatSync(assertContainedNoSymlink(root, target, 'Revision target'), {bigint: true}) : null;
   if (existing && !existing.isFile()) throw new CliError(2, 'Revision requires an existing regular file.');
   const payload = readDocumentInput();
-  const mode = loaded.settings.output.file_mode;
+  const mode = parsed.fileMode || DEFAULT_OUTPUT_MODE;
+  if (!OCTAL_MODE_RE.test(mode)) throw new CliError(2, '--mode must be 0600 or 0640.');
   if (mode === '0640') verifyModeException(loaded, parsed.exception, target);
   else if (parsed.exception !== null) throw new CliError(2, '--exception applies only to mode 0640.');
   const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
@@ -3276,13 +3156,12 @@ export class CliRunner {
       'Usage:',
       '  node doc-creator.node.mjs --help | -h',
       '  node doc-creator.node.mjs --version | -V',
-      '  node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>]',
-      '  node doc-creator.node.mjs --settings-get <dot.path> [--config-dir <dir>] [--workspace <dir>]',
-      '  node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>]',
+      '  node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '  node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]',
       '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
-      '  node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--revise] [--exception <record>]',
+      '  node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]',
       '    Read UTF-8 stdin. Relative destinations use --root or the explicit workspace. --revise selects an existing file.',
-      '    For 0640, supply a committed Markdown decision log or phase report relative to --workspace.',
+      '    For --mode 0640, supply a committed Markdown decision log or phase report relative to --workspace.',
       '    Use a doc-creator-exception fenced YAML block: criterion (CPS-003), status (approved), approver (base maintainer.role),',
       '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
       '  node doc-creator.node.mjs --check-index --root <dir>',
@@ -3290,7 +3169,7 @@ export class CliRunner {
       '',
       'Exit codes:',
       '  0  Success',
-      '  1  Validation violation or missing setting',
+      '  1  Validation violation',
       '  2  Usage error, symlink/filesystem/prerequisite failure, or unavailable optional validator',
       '',
     ].join('\n');
@@ -3346,11 +3225,14 @@ export class CliRunner {
     let mode = null;
     let revise = false;
     let exception = null;
-    let settingsKey = null;
+    let fileMode = null;
     let configDir = null;
     let workspaceDir = null;
     let rootDir = null;
     let markdownlintConfig = null;
+    let specsRoot = null;
+    let specsAdapter = null;
+    let specsCatalog = null;
     const files = [];
     let endOfOptions = false;
 
@@ -3398,11 +3280,6 @@ export class CliRunner {
         case '--check-config':
           setMode('check-config');
           break;
-        case '--settings-get':
-          setMode('settings-get');
-          settingsKey = requireOptionValue(arg, i);
-          i += 1;
-          break;
         case '--resolve-specs':
           setMode('resolve-specs');
           break;
@@ -3421,6 +3298,26 @@ export class CliRunner {
         case '--exception':
           if (exception !== null) throw new CliError(2, 'Duplicate --exception.');
           exception = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--mode':
+          if (fileMode !== null) throw new CliError(2, 'Duplicate --mode.');
+          fileMode = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--specs-root':
+          if (specsRoot !== null) throw new CliError(2, 'Duplicate --specs-root.');
+          specsRoot = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--specs-adapter':
+          if (specsAdapter !== null) throw new CliError(2, 'Duplicate --specs-adapter.');
+          specsAdapter = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--specs-catalog':
+          if (specsCatalog !== null) throw new CliError(2, 'Duplicate --specs-catalog.');
+          specsCatalog = requireOptionValue(arg, i);
           i += 1;
           break;
         case '--check-index':
@@ -3477,11 +3374,14 @@ export class CliRunner {
       mode,
       revise,
       exception,
-      settingsKey,
+      fileMode,
       configDir,
       workspaceDir,
       rootDir,
       markdownlintConfig,
+      specsRoot,
+      specsAdapter,
+      specsCatalog,
       files,
     };
     this.validateModeOptions(parsed);
@@ -3490,21 +3390,15 @@ export class CliRunner {
 
   /**
    * Rejects disallowed or missing option combinations per mode.
-   * @param {{
-   *   mode: string,
-   *   settingsKey: string | null,
-   *   revise: boolean,
-   *   exception: string | null,
-   *   configDir: string | null,
-   *   workspaceDir: string | null,
-   *   rootDir: string | null,
-   *   markdownlintConfig: string | null,
-   *   files: string[],
-   * }} parsed
+   * @param {ReturnType<CliRunner['parseArgs']>} parsed
    */
   validateModeOptions(parsed) {
-    if ((parsed.revise || parsed.exception !== null) && parsed.mode !== 'write-doc') {
-      throw new CliError(2, '--revise and --exception require --write-doc.');
+    if ((parsed.revise || parsed.exception !== null || parsed.fileMode !== null) && parsed.mode !== 'write-doc') {
+      throw new CliError(2, '--mode, --revise, and --exception require --write-doc.');
+    }
+    if ((parsed.specsRoot !== null || parsed.specsAdapter !== null || parsed.specsCatalog !== null) &&
+        parsed.mode !== 'resolve-specs') {
+      throw new CliError(2, '--specs-root, --specs-adapter, and --specs-catalog require --resolve-specs.');
     }
     const rejectExtras = (allowed) => {
       if (!allowed.configDir && parsed.configDir !== null) {
@@ -3536,7 +3430,8 @@ export class CliRunner {
         rejectExtras({});
         break;
       case 'check-config':
-      case 'settings-get':
+        rejectExtras({configDir: true, workspaceDir: true, markdownlintConfig: true});
+        break;
       case 'resolve-specs':
         rejectExtras({configDir: true, workspaceDir: true});
         break;
@@ -3591,7 +3486,9 @@ export class CliRunner {
           workspaceDir: parsed.workspaceDir,
         });
         const loaded = panel.load();
-        const policy = ControlPanel.markdownlintPolicy(loaded);
+        const policy = parsed.markdownlintConfig !== null
+          ? path.resolve(parsed.markdownlintConfig)
+          : ControlPanel.markdownlintPolicy(loaded);
         if (policy !== null) {
           const validator = new DocumentValidator(this.validatorOptions);
           validator.verifyMarkdownlintPolicy(policy);
@@ -3601,26 +3498,7 @@ export class CliRunner {
           loaded.overridePath !== null
             ? ` (with workspace override ${loaded.overridePath})`
             : '';
-        this.stdout(`OK: Control Panel valid (${loaded.configDir})${suffix}\n`);
-        return 0;
-      }
-
-      case 'settings-get': {
-        const panel = new ControlPanel({
-          configDir: parsed.configDir || undefined,
-          workspaceDir: parsed.workspaceDir,
-        });
-        const loaded = panel.load();
-        const value = ControlPanel.getValue(loaded.settings, parsed.settingsKey);
-        if (value === null) {
-          this.stdout('null\n');
-        } else if (typeof value === 'string') {
-          this.stdout(`${value}\n`);
-        } else if (typeof value === 'number' || typeof value === 'boolean') {
-          this.stdout(`${String(value)}\n`);
-        } else {
-          this.stdout(`${JSON.stringify(value)}\n`);
-        }
+        this.stdout(`OK: Declarative settings valid (${loaded.configDir})${suffix}\n`);
         return 0;
       }
 
@@ -3630,7 +3508,11 @@ export class CliRunner {
           workspaceDir: parsed.workspaceDir,
         });
         const loaded = panel.load();
-        const resolved = SpecResolver.resolve(loaded);
+        const resolved = SpecResolver.resolve(loaded, {
+          specsRoot: parsed.specsRoot,
+          specsAdapter: parsed.specsAdapter,
+          specsCatalog: parsed.specsCatalog,
+        });
         this.stdout(`${JSON.stringify(resolved, null, 2)}\n`);
         return 0;
       }
