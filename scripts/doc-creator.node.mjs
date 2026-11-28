@@ -164,20 +164,22 @@ function assertRealFile(filePath, label) {
 }
 
 /**
- * Verifies a path is not group- or world-writable (`mode & 0o022 === 0`).
+ * Verifies a path is not world-writable (`mode & 0o002 === 0`).
+ * Accepts standard Debian user/group modes (`0700`/`0755`/`0775`, `0600`/`0644`/`0664`)
+ * while rejecting insecure world-writable modes (`o+w`).
  * @param {string} targetPath
  * @param {string} label
  */
-function assertNoGroupWorldWrite(targetPath, label) {
+function assertNoWorldWrite(targetPath, label) {
   const resolved = path.resolve(targetPath);
   const st = lstatOrNull(resolved);
   if (st === null) {
     throw new CliError(2, `${label} does not exist: ${resolved}`);
   }
-  if ((st.mode & 0o022) !== 0) {
+  if ((st.mode & 0o002) !== 0) {
     throw new CliError(
       2,
-      `${label} must not be group- or world-writable: ${resolved}`,
+      `${label} must not be world-writable: ${resolved}`,
     );
   }
 }
@@ -1325,7 +1327,7 @@ export class StrictYamlParser {
 /**
  * Loads and validates the declarative Markdown settings file (`config/settings.md`),
  * optional workspace override, optional local license templates, and optional
- * `markdownlint.jsonc` policy without following symlinks or allowing group/world write.
+ * `markdownlint.jsonc` policy without following symlinks or allowing world write.
  */
 export class ControlPanel {
   /**
@@ -1356,7 +1358,7 @@ export class ControlPanel {
   load() {
     const resolvedConfigDir = assertRealDirectory(this.configDir, 'Config directory');
     assertNoSymlinkFromCommonAncestor(path.parse(resolvedConfigDir).root, resolvedConfigDir, 'Control Panel');
-    assertNoGroupWorldWrite(resolvedConfigDir, 'Config directory');
+    assertNoWorldWrite(resolvedConfigDir, 'Config directory');
 
     const baseFile = assertContainedNoSymlink(
       resolvedConfigDir,
@@ -1392,7 +1394,7 @@ export class ControlPanel {
         overridePath = null;
       }
       if (overridePath !== null) {
-        assertNoGroupWorldWrite(path.dirname(overridePath), 'Workspace config directory');
+        assertNoWorldWrite(path.dirname(overridePath), 'Workspace config directory');
         const overrideText = this.readAndValidateSettingsMarkdown(
           overridePath,
           'Workspace override settings.md',
@@ -1468,7 +1470,7 @@ export class ControlPanel {
     if (!st.isDirectory()) {
       throw new CliError(2, `Licenses path must be a directory: ${licensesDir}`);
     }
-    assertNoGroupWorldWrite(licensesDir, 'Licenses directory');
+    assertNoWorldWrite(licensesDir, 'Licenses directory');
     for (const entry of fs.readdirSync(licensesDir)) {
       const entryPath = path.join(licensesDir, entry);
       const entrySt = lstatOrNull(entryPath);
@@ -1479,7 +1481,7 @@ export class ControlPanel {
       if (!entrySt.isFile()) {
         throw new CliError(2, `License template must be a regular file: ${entryPath}`);
       }
-      assertNoGroupWorldWrite(entryPath, `License template ${entry}`);
+      assertNoWorldWrite(entryPath, `License template ${entry}`);
     }
   }
 
@@ -1552,8 +1554,8 @@ export class ControlPanel {
    * @returns {string}
    */
   readAndValidateSettingsMarkdown(filePath, label) {
-    assertNoGroupWorldWrite(path.dirname(filePath), `${label} directory`);
-    assertNoGroupWorldWrite(filePath, label);
+    assertNoWorldWrite(path.dirname(filePath), `${label} directory`);
+    assertNoWorldWrite(filePath, label);
     let buf;
     try {
       buf = fs.readFileSync(filePath);

@@ -35,7 +35,7 @@ The package implements the two-layer architecture specified in [instructions/cre
 | `config/settings.example.md` | Neutral declarative Markdown settings template. Copy to untracked `config/settings.md` for local configuration. |
 | `instructions/creator-document-authoring-procedure.md` | Specification-agnostic authoring standard operating procedure (`SOP@core`) and universal GFM authoring rules. |
 | `instructions/creator-doc-specs-instruction.md` | Default `doc-specs` catalog adapter work instruction (`WORK-INSTRUCTION@core`) for progressive discovery, contract binding, and staging classification. |
-| `instructions/creator-control-panel-standard.md` | Binding standard (`STANDARD@core`) governing declarative settings, permissions (no group/world write), workspace overrides, and `CPS-003` exceptions. |
+| `instructions/creator-control-panel-standard.md` | Binding standard (`STANDARD@core`) governing declarative settings, permissions (no world write), workspace overrides, and `CPS-003` exceptions. |
 | `instructions/creator-architecture-description.md` | System architecture description (`ARCHITECTURE-DESCRIPTION@core`) covering layer boundaries, authoring control flow, and the generic operational staging taxonomy contract. |
 | `scripts/doc-creator.node.mjs` | Zero-dependency Node.js ESM CLI (`1.0.0`) for settings checks, specification resolution, document validation, atomic writes, and staging catalog indexing. |
 | `llms.txt` | Concise repository entrypoint for automated readers. |
@@ -46,11 +46,10 @@ The package implements the two-layer architecture specified in [instructions/cre
 
 ## Quickstart
 
-1. Copy the neutral settings template to your untracked local `config/settings.md` without group/world write permissions:
+1. Copy the neutral settings template to your untracked local `config/settings.md`:
 
    ```bash
    cp config/settings.example.md config/settings.md
-   chmod go-w config config/settings.md
    ```
 
 1. Edit `config/settings.md` to declare your organization, maintainer, developer attribution, language tie-break preferences, host metadata, and optional brand marks.
@@ -86,7 +85,7 @@ Run `node scripts/doc-creator.node.mjs --help` for live command syntax.
 | --- | --- |
 | `--help`, `-h` | Print CLI usage, option details, and exit codes. |
 | `--version`, `-V` | Print the package version (`1.0.0`). |
-| `--check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate declarative `config/settings.md`, non-group/world-writable permissions (`mode & 0o022 === 0`), symlink absence, workspace override, optional `config/licenses/`, and optional validator prerequisites. |
+| `--check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate declarative `config/settings.md`, non-world-writable permissions (`mode & 0o002 === 0`), symlink absence, workspace override, optional `config/licenses/`, and optional validator prerequisites. |
 | `--resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]` | Resolve and verify real non-symlink `root`, `adapter`, and `catalog` targets, emitting deterministic JSON. |
 | `--check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate standalone and `FM-01` native-surface (`AGENTS.md`, `PLAN.md`) Markdown documents for encoding, frontmatter, GFM hygiene, link containment, and optional `markdownlint-cli2` compliance. |
 | `--write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]` | Atomically write UTF-8 stdin (`temp -> fsync -> rename`) inside `--root` or `--workspace` at `0600` default (`--mode 0640` requires `--workspace` and a current approved `CPS-003` exception record). Pass `--revise` to update an authorized existing file. |

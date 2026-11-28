@@ -23,7 +23,7 @@ Keep the repository strictly limited to generic, production-ready generator code
 
 Before opening a pull request, run these checks against your modified tree:
 
-1. Validate `config/settings.example.md` by copying it into a temporary non-group/world-writable directory as `settings.md` and running:
+1. Validate `config/settings.example.md` by copying it into a temporary non-world-writable directory as `settings.md` and running:
 
    ```bash
    node scripts/doc-creator.node.mjs --check-config --config-dir <temp-config-dir>
