@@ -2680,6 +2680,10 @@ export class CatalogManager {
         continue;
       }
 
+      if (depth === 0 && entry.name === '.git' && st.isDirectory()) {
+        continue;
+      }
+
       if (st.isDirectory()) {
         if (depth >= 3) {
           violations.push(
