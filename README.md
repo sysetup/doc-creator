@@ -46,13 +46,13 @@ The package implements the two-layer architecture specified in [instructions/cre
 
 ## Quickstart
 
-1. Copy the neutral settings template to your untracked local `config/settings.md`:
+1. If `config/settings.md` is absent, copy the neutral template to create the Git-ignored local file.
 
    ```bash
    cp config/settings.example.md config/settings.md
    ```
 
-1. Edit `config/settings.md` to declare your organization, maintainer, developer attribution, language tie-break preferences, host metadata, and optional brand marks.
+1. Edit `config/settings.md` directly to declare your organization, maintainer, developer attribution, language tie-break preferences, host metadata, and optional brand marks.
 1. Verify the CLI version and validate your declarative settings:
 
    ```bash
@@ -88,7 +88,7 @@ Run `node scripts/doc-creator.node.mjs --help` for live command syntax.
 | `--check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate declarative `config/settings.md`, non-world-writable permissions (`mode & 0o002 === 0`), symlink absence, workspace override, optional `config/licenses/`, and optional validator prerequisites. |
 | `--resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]` | Resolve and verify real non-symlink `root`, `adapter`, and `catalog` targets, emitting deterministic JSON. |
 | `--check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate standalone and `FM-01` native-surface (`AGENTS.md`, `PLAN.md`) Markdown documents for encoding, frontmatter, GFM hygiene, link containment, and optional `markdownlint-cli2` compliance. |
-| `--write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]` | Atomically write UTF-8 stdin (`temp -> fsync -> rename`) inside `--root` or `--workspace` at `0600` default (`--mode 0640` requires `--workspace` and a current approved `CPS-003` exception record). Pass `--revise` to update an authorized existing file. |
+| `--write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600\|0640>] [--revise] [--exception <record>]` | Atomically write UTF-8 stdin (`temp -> fsync -> rename`) inside `--root` or `--workspace` at `0600` default (`--mode 0640` requires `--workspace` and a current approved `CPS-003` exception record). Pass `--revise` to update an authorized existing file. |
 | `--check-index --root <dir>` | Verify RFC 4180 staging `INDEX.csv` synchronization, naming grammar, and containment inside `--root`. |
 | `--write-index --root <dir>` | Deterministically generate and atomically write staging `INDEX.csv` inside `--root`. |
 
