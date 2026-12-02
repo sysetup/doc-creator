@@ -1,6 +1,6 @@
 # Declarative Host and Workspace Settings
 
-This file declares uniform non-secret authoring, attribution, documentary, branding, host, and language-preference defaults read directly by agents without external template renderers or query scripts.
+This file declares uniform non-secret authoring, attribution, documentary, branding, and host defaults read directly by agents without external template renderers or query scripts.
 
 ## Precedence and Guardrails
 
@@ -56,12 +56,3 @@ This file declares uniform non-secret authoring, attribution, documentary, brand
 | --- | --- |
 | `host.alias` | `documentation-host` |
 | `host.timezone` | `UTC` |
-
-## Language Selection Tie-Break Preferences
-
-Apply only after neutral engineering evaluation establishes material equivalence among viable candidates:
-
-| Key | Ordered Preferences |
-| --- | --- |
-| `language_preferences.installable_program` | `Rust`, `C++` |
-| `language_preferences.operational_script` | `Bash`, `Python` |

@@ -25,7 +25,7 @@ The package implements the two-layer architecture specified in [instructions/cre
 
 - **Layer 1 (Document Generator):** Lives inside `doc-creator/` and owns the specification-agnostic authoring SOP, specification-catalog adapter contract, declarative settings standard, universal GitHub Flavored Markdown (GFM) hygiene rules, and CLI verification and atomic-write tooling.
 - **Layer 2 (External sibling resources):** Consists of the sibling read-only specification library (`../doc-specs`), optional read-only operational catalog (`../doc-operations/INDEX.csv`), and optional writable staging tree (`../doc-requests`), overridable via CLI flags.
-- **Declarative settings (`config/settings.md`):** Documentary defaults, developer attribution (`developer.*`), language tie-break preferences (`language_preferences.*`), and opt-in visual branding (`brand.*`) live in `config/settings.md` (instantiated from `config/settings.example.md`) and are read directly by agents without query scripts or template renderers, alongside optional untracked local license templates under `config/licenses/`.
+- **Declarative settings (`config/settings.md`):** Documentary defaults, developer attribution (`developer.*`), and opt-in visual branding (`brand.*`) live in `config/settings.md` (instantiated from `config/settings.example.md`) and are read directly by agents without query scripts or template renderers, alongside optional untracked local license templates under `config/licenses/`.
 - **Override precedence:** Effective defaults resolve in strict order `Task > Workspace override > Host settings`, where an optional sparse workspace override lives at `<workspace>/.agents/doc-creator/config/settings.md`.
 
 ## Repository layout
@@ -52,7 +52,7 @@ The package implements the two-layer architecture specified in [instructions/cre
    cp config/settings.example.md config/settings.md
    ```
 
-1. Edit `config/settings.md` directly to declare your organization, maintainer, developer attribution, language tie-break preferences, host metadata, and optional brand marks.
+1. Edit `config/settings.md` directly to declare your organization, maintainer, developer attribution, host metadata, and optional brand marks.
 1. Verify the CLI version and validate your declarative settings:
 
    ```bash
