@@ -43,7 +43,7 @@ const DEFAULT_REVIEW_CYCLE_MONTHS = 12;
 
 const OCTAL_MODE_RE = /^06[04]0$/;
 const DIR_SEGMENT_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
-const DOC_BASENAME_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,3}\.md$/;
+const DOC_BASENAME_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,3}\.md$/;
 const TOPIC_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const JSON_NUMBER_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 
@@ -1701,7 +1701,7 @@ export class DocumentValidator {
     if (options.catalogMode) {
       if (!DOC_BASENAME_RE.test(baseName)) {
         violations.push(
-          `Basename "${baseName}" must match ^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,3}\\.md$.`,
+          `Basename "${baseName}" must match ^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,3}\\.md$.`,
         );
       }
     } else if (
@@ -1709,7 +1709,7 @@ export class DocumentValidator {
       !NATIVE_SURFACE_BASENAMES.has(baseName)
     ) {
       violations.push(
-        `Basename "${baseName}" must match kebab-case 3-4 segment .md grammar or an allowed native surface filename.`,
+        `Basename "${baseName}" must match kebab-case 2-4 segment .md grammar or an allowed native surface filename.`,
       );
     }
 
