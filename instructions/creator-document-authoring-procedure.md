@@ -114,7 +114,7 @@ Every document produced under `DAP-04` MUST satisfy these GitHub Flavored Markdo
 - **Lists:** Use `-` for unordered lists and `1.` for ordered lists; indent every nested list level by exactly `4` spaces; keep list-item spacing uniform.
 - **Code blocks:** Fence code with triple backticks and an explicit language identifier (such as `bash`, `yaml`, `json`, or `text`); close every fence cleanly; never prefix executable commands with interactive shell prompts (`$` or `#`).
 - **Tables:** Use compact GFM pipe tables with leading and trailing pipes, single-space cell padding, and standard `---` separator rows.
-- **Links and filenames:** Use portable relative Markdown links contained strictly inside the document root; never hardcode machine-local absolute home paths or links that escape containment boundaries. Name standalone files using `3`–`4` lowercase `kebab-case` segments ending in `.md`, or an explicitly governed native-surface filename when mandated by the active contract.
+- **Links and filenames:** Use portable relative Markdown links contained strictly inside the document root; never hardcode machine-local absolute home paths or links that escape containment boundaries. Name standalone files using `2`–`4` lowercase `kebab-case` tokens (maximum `4` tokens) ending in `.md`, or an explicitly governed native-surface filename when mandated by the active contract.
 - **Opt-in branding:** Omit `brand.*` ASCII banners, taglines, and website footers unless explicitly requested by the `Requester` or mandated by the active document contract.
 
 ### CLI invocation reference
