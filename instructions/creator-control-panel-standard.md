@@ -32,7 +32,7 @@ not_for:
 - **Accountable maintainer:** Inherits the default maintainer declared in `../config/settings.md` (`maintainer.role` and `maintainer.name`), referred to throughout this standard as the `Documentation Authority`.
 - **Affected roles, activities, and artifacts:** Applies to the `Documentation Authority`, `Author`, `Requester`, workspace owners, and `Reviewer` roles during settings authoring, workspace override authoring, configuration preflight validation, and specification or validator resolution. Governs `doc-creator/config/`, the neutral template `../config/settings.example.md`, the active local `../config/settings.md`, optional local license templates under `../config/licenses/`, optional `../config/markdownlint.jsonc`, any sparse override file at `<workspace>/.agents/doc-creator/config/settings.md`, and `../scripts/doc-creator.node.mjs`.
 - **Scope boundaries and exclusions:** Governs declarative non-secret host and workspace constants (`brand.*`, `developer.*`, `document.*`, `host.*`, `maintainer.*`, `organization`), optional local license templates under `../config/licenses/`, and convention-based CLI defaults (`../doc-specs`, `instructions/creator-doc-specs-instruction.md`, `INDEX.csv`, `../doc-operations/INDEX.csv`, `../doc-requests`, optional `config/markdownlint.jsonc`). Explicitly excludes secrets or credentials, volatile tool or document version pins, operational catalogs, and specification-library internals.
-- **Controlled edition:** Identified by the unified package corpus version in repository `CHANGELOG.md` plus Git commit revision, paired with `../scripts/doc-creator.node.mjs --version` (initial first-party release series `1.0` / `1.0.0`; `0.x` identifiers are reserved and prohibited).
+- **Controlled edition:** Identified by the unified package version in repository `CHANGELOG.md` plus Git commit revision, paired with `../scripts/doc-creator.node.mjs --version` (initial first-party release series `1.0` / `1.0.0`; `0.x` identifiers are reserved and prohibited).
 - **Issuance state and date of effect:**
     - **Issuance state:** `effective` for release `1.0.0` (distinguished from `proposed`, `authorized`, and `superseded`/`retired`).
     - **Date of effect:** Effective upon initial release `1.0.0` of `doc-creator`. Approval date, date of effect, and any compliance deadline for subsequent editions are tracked separately in repository `CHANGELOG.md` and Git history when they differ.
@@ -88,7 +88,7 @@ Every primary `../config/settings.md` file MUST declare the uniform non-secret d
 | `host.timezone` | Non-empty string | Default timezone identifier for timestamped document records. |
 | `maintainer.actor` | Non-empty string | Default maintainer handle or account label for body attribution. |
 | `maintainer.id` | Non-empty string | Default maintainer authority identifier for governance records. |
-| `maintainer.name` | Non-empty string | Default accountable maintainer display name inherited by corpus documents. |
+| `maintainer.name` | Non-empty string | Default accountable maintainer display name inherited by dataset documents. |
 | `maintainer.role` | Non-empty string | Default accountable role (`Documentation Authority`) governing approvals and exceptions. |
 | `organization` | Non-empty string | Owning organization identifier when attribution is required. |
 

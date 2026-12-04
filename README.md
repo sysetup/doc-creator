@@ -17,7 +17,7 @@
 
 The package pairs a zero-dependency Node.js ESM CLI ([scripts/doc-creator.node.mjs](scripts/doc-creator.node.mjs)) using `node:*` built-in modules only with four governing instruction documents under `instructions/` and a neutral declarative Markdown settings template ([config/settings.example.md](config/settings.example.md)). An optional external `markdownlint-cli2` policy (`config/markdownlint.jsonc` or `--markdownlint-config`) runs fail-closed when present.
 
-`doc-creator` separates document authoring mechanics from concrete specification collections and organization-specific operational corpora so each layer can evolve or be replaced independently.
+`doc-creator` separates document authoring mechanics from concrete specification collections and organization-specific operational datasets so each layer can evolve or be replaced independently.
 
 ## Architecture
 
@@ -37,8 +37,7 @@ The package implements the two-layer architecture specified in [instructions/cre
 | `instructions/creator-doc-specs-instruction.md` | Default `doc-specs` catalog adapter work instruction (`WORK-INSTRUCTION@core`) for progressive discovery, contract binding, and staging classification. |
 | `instructions/creator-control-panel-standard.md` | Binding standard (`STANDARD@core`) governing declarative settings, permissions (no world write), workspace overrides, and `CPS-003` exceptions. |
 | `instructions/creator-architecture-description.md` | System architecture description (`ARCHITECTURE-DESCRIPTION@core`) covering layer boundaries, authoring control flow, and the generic operational staging taxonomy contract. |
-| `scripts/doc-creator.node.mjs` | Zero-dependency Node.js ESM CLI (`1.0.0`) for settings checks, specification resolution, document validation, atomic writes, and staging catalog indexing. |
-| `llms.txt` | Concise repository entrypoint for automated readers. |
+| `scripts/doc-creator.node.mjs` | Zero-dependency Node.js ESM CLI (`1.0.0`) for settings checks, specification resolution, document validation, atomic writes, staging catalog indexing, and Passive Compressed Dataset Map synthesis/verification. |
 | `CHANGELOG.md` | Version history following Keep a Changelog `1.1.0`. |
 | `CONTRIBUTING.md` | Engineering standards, repository hygiene rules, and pre-submission checks. |
 | `SECURITY.md` | Vulnerability reporting route and enforced security invariants. |
@@ -87,10 +86,12 @@ Run `node scripts/doc-creator.node.mjs --help` for live command syntax.
 | `--version`, `-V` | Print the package version (`1.0.0`). |
 | `--check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate declarative `config/settings.md`, non-world-writable permissions (`mode & 0o002 === 0`), symlink absence, workspace override, optional `config/licenses/`, and optional validator prerequisites. |
 | `--resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]` | Resolve and verify real non-symlink `root`, `adapter`, and `catalog` targets, emitting deterministic JSON. |
-| `--check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate standalone and `FM-01` native-surface (`AGENTS.md`, `PLAN.md`) Markdown documents for encoding, frontmatter, GFM hygiene, link containment, and optional `markdownlint-cli2` compliance. |
+| `--check-doc <file...> [--root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate standalone and `FM-01` native-surface (`AGENTS.md`, `PLAN.md`) Markdown documents for encoding, frontmatter, GFM hygiene, link containment (or zero-cross-reference isolation, `## Contents` TOC above `10 KiB` / `80` lines, and `30 KiB` ceiling in operational dataset mode), and optional `markdownlint-cli2` compliance. |
 | `--write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600\|0640>] [--revise] [--exception <record>]` | Atomically write UTF-8 stdin (`temp -> fsync -> rename`) inside `--root` or `--workspace` at `0600` default (`--mode 0640` requires `--workspace` and a current approved `CPS-003` exception record). Pass `--revise` to update an authorized existing file. |
-| `--check-index --root <dir>` | Verify RFC 4180 staging `INDEX.csv` synchronization, naming grammar, and containment inside `--root`. |
-| `--write-index --root <dir>` | Deterministically generate and atomically write staging `INDEX.csv` inside `--root`. |
+| `--check-index --root <dir>` | Verify RFC 4180 dataset or staging `INDEX.csv` synchronization, naming grammar, and containment inside `--root`. |
+| `--write-index --root <dir>` | Deterministically generate and atomically write dataset or staging `INDEX.csv` inside `--root`. |
+| `--check-map <agents-file> --root <dataset-root>` | Verify 1:1 parity between the delimited Passive Compressed Dataset Map in `<agents-file>` and `<dataset-root>/INDEX.csv`, enforcing the `24,000`-byte hub ceiling. |
+| `--write-map <agents-file> --root <dataset-root>` | Deterministically synthesize and atomically write the delimited Passive Compressed Dataset Map inside `<agents-file>` from `<dataset-root>/INDEX.csv` within the `24,000`-byte hub ceiling. |
 
 Exit codes:
 
@@ -110,5 +111,4 @@ Replacing the default `doc-specs` collection requires zero edits to [scripts/doc
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 - Contribution guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy and vulnerability reporting: [SECURITY.md](SECURITY.md)
-- Automated-reader index: [llms.txt](llms.txt)
 - License: [MIT License](LICENSE)

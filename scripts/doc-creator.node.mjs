@@ -8,10 +8,12 @@
  *   node doc-creator.node.mjs --version
  *   node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
  *   node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]
- *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
+ *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
  *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]
  *   node doc-creator.node.mjs --check-index --root <dir>
  *   node doc-creator.node.mjs --write-index --root <dir>
+ *   node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>
+ *   node doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>
  */
 
 import {spawnSync} from 'node:child_process';
@@ -25,6 +27,22 @@ export const VERSION = '1.0.0';
 
 /** Maximum regular file size accepted for YAML and Markdown inputs (1 MiB). */
 export const MAX_FILE_BYTES = 1048576;
+
+/** Maximum byte size for an operational dataset document (30 KiB). */
+export const MAX_DATASET_DOC_BYTES = 30720;
+
+/** Byte threshold above which an operational dataset document requires `## Contents` (10 KiB). */
+export const DATASET_TOC_BYTE_THRESHOLD = 10240;
+
+/** Line-count threshold above which an operational dataset document requires `## Contents`. */
+export const DATASET_TOC_LINE_THRESHOLD = 80;
+
+/** Maximum byte size for an agents instruction file carrying a Passive Compressed Dataset Map. */
+export const MAX_AGENTS_MAP_FILE_BYTES = 24000;
+
+/** Canonical delimiter lines bounding the Passive Compressed Dataset Map. */
+export const DATASET_MAP_BEGIN = '<!-- BEGIN DATASET MAP -->';
+export const DATASET_MAP_END = '<!-- END DATASET MAP -->';
 
 /** Bounded subprocess timeout in milliseconds for optional markdownlint-cli2. */
 export const DEFAULT_MARKDOWNLINT_TIMEOUT_MS = 15000;
@@ -50,6 +68,14 @@ const JSON_NUMBER_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 const NATIVE_SURFACE_BASENAMES = new Set([
   'AGENTS.md',
   'PLAN.md',
+]);
+
+const REPO_ROOT_META_FILES = new Set([
+  'README.md',
+  'CHANGELOG.md',
+  'CONTRIBUTING.md',
+  'SECURITY.md',
+  'LICENSE.md',
 ]);
 
 const REQUIRED_FRONTMATTER_KEYS = Object.freeze([
@@ -1660,9 +1686,46 @@ export class SpecResolver {
 }
 
 /**
+ * Determines whether `rootDir` is an operational dataset root (directory named
+ * `doc-operations` or `doc-requests`, or containing a regular `INDEX.csv`).
+ * @param {string | null} rootDir
+ * @returns {boolean}
+ */
+export function isOperationalDatasetRoot(rootDir) {
+  if (rootDir === null) {
+    return false;
+  }
+  const base = path.basename(rootDir);
+  if (base === 'doc-operations' || base === 'doc-requests') {
+    return true;
+  }
+  const indexSt = lstatOrNull(path.join(rootDir, 'INDEX.csv'));
+  return indexSt !== null && !indexSt.isSymbolicLink() && indexSt.isFile();
+}
+
+/**
+ * Generates a deterministic GitHub-style heading anchor slug matching MD051.
+ * @param {string} rawTitle
+ * @returns {string}
+ */
+export function slugifyHeading(rawTitle) {
+  const plain = rawTitle
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/(\*\*|__|\*|~~)/g, '')
+    .trim()
+    .toLowerCase();
+  return plain
+    .replace(/[^\p{L}\p{M}\p{N} _-]/gu, '')
+    .replace(/ /g, '-');
+}
+
+/**
  * Option 2A Markdown validator: native zero-dependency structural, encoding,
- * Semantic-Discovery frontmatter, purity, fence, template, and relative-link
- * checks plus an optional fail-closed `markdownlint-cli2` hook.
+ * Semantic-Discovery frontmatter, purity, fence, template, dataset isolation,
+ * TOC, size-ceiling, and relative-link checks plus an optional fail-closed
+ * `markdownlint-cli2` hook.
  */
 export class DocumentValidator {
   /**
@@ -1673,13 +1736,67 @@ export class DocumentValidator {
     this.envPath =
       options.envPath !== undefined ? options.envPath : process.env.PATH || '';
     this.timeoutMs = options.timeoutMs || DEFAULT_MARKDOWNLINT_TIMEOUT_MS;
+    /** @type {Map<string, {relPaths: Set<string>, basenames: Map<string, Set<string>>}>} */
+    this.operationalInventoryCache = new Map();
+  }
+
+  /**
+   * Collects operational `.md` paths at depth >= 1 under `rootDir` for sibling
+   * cross-reference detection. Results are cached per validator instance.
+   * @param {string} rootDir
+   * @returns {{relPaths: Set<string>, basenames: Map<string, Set<string>>}}
+   */
+  getOperationalInventory(rootDir) {
+    const cached = this.operationalInventoryCache.get(rootDir);
+    if (cached) {
+      return cached;
+    }
+    const relPaths = new Set();
+    const basenames = new Map();
+    const walk = (currentDir, depth) => {
+      let entries;
+      try {
+        entries = fs.readdirSync(currentDir, {withFileTypes: true});
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (depth === 0 && entry.name === '.git') {
+          continue;
+        }
+        const fullPath = path.join(currentDir, entry.name);
+        const st = lstatOrNull(fullPath);
+        if (st === null || st.isSymbolicLink()) {
+          continue;
+        }
+        if (st.isDirectory()) {
+          walk(fullPath, depth + 1);
+          continue;
+        }
+        if (depth >= 1 && st.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          const relLower = path.relative(rootDir, fullPath).split(path.sep).join('/').toLowerCase();
+          const baseLower = entry.name.toLowerCase();
+          relPaths.add(relLower);
+          let set = basenames.get(baseLower);
+          if (!set) {
+            set = new Set();
+            basenames.set(baseLower, set);
+          }
+          set.add(relLower);
+        }
+      }
+    };
+    walk(rootDir, 0);
+    const inventory = {relPaths, basenames};
+    this.operationalInventoryCache.set(rootDir, inventory);
+    return inventory;
   }
 
   /**
    * Validates one Markdown document natively and returns extracted metadata
    * plus any collected validation violations.
    * @param {string} filePath
-   * @param {{rootDir?: string | null, catalogMode?: boolean}} [options]
+   * @param {{rootDir?: string | null, catalogMode?: boolean, datasetMode?: boolean}} [options]
    * @returns {{
    *   filePath: string,
    *   text: string | null,
@@ -1695,6 +1812,11 @@ export class DocumentValidator {
       resolvedRoot = assertRealDirectory(options.rootDir, 'Root directory');
       assertContainedNoSymlink(resolvedRoot, resolvedFile, 'Document file');
     }
+
+    const datasetMode =
+      options.datasetMode === true ||
+      options.catalogMode === true ||
+      isOperationalDatasetRoot(resolvedRoot);
 
     const violations = [];
     const baseName = path.basename(resolvedFile);
@@ -1743,6 +1865,11 @@ export class DocumentValidator {
         violations,
       };
     }
+    if (datasetMode && buf.length > MAX_DATASET_DOC_BYTES) {
+      violations.push(
+        `Operational dataset document exceeds maximum size of ${MAX_DATASET_DOC_BYTES} bytes (${buf.length} bytes).`,
+      );
+    }
 
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
       violations.push('UTF-8 BOM is prohibited.');
@@ -1789,6 +1916,7 @@ export class DocumentValidator {
       resolvedFile,
       resolvedRoot,
       violations,
+      {datasetMode, byteLength: buf.length},
     );
 
     return {
@@ -1803,7 +1931,7 @@ export class DocumentValidator {
   /**
    * Validates a list of files using native checks and optional `markdownlint-cli2`.
    * @param {string[]} filePaths
-   * @param {{rootDir?: string | null, markdownlintConfigPath?: string | null}} [options]
+   * @param {{rootDir?: string | null, markdownlintConfigPath?: string | null, datasetMode?: boolean}} [options]
    * @returns {{
    *   results: Array<{filePath: string, violations: string[]}>,
    *   markdownlintStatus: string,
@@ -1828,6 +1956,7 @@ export class DocumentValidator {
     for (const filePath of filePaths) {
       const native = this.validateNativeFile(filePath, {
         rootDir: options.rootDir ?? null,
+        datasetMode: options.datasetMode === true,
       });
       const violations = [...native.violations];
 
@@ -2216,21 +2345,43 @@ export class DocumentValidator {
   /**
    * Validates Markdown body rules: closed code fences, trailing spaces outside
    * code fences, single H1 matching frontmatter title, no unresolved template
-   * delimiters outside code, and valid contained relative links.
+   * delimiters outside code, dataset zero-cross-reference and `## Contents` TOC
+   * rules (in operational dataset mode), or contained relative links (in Layer 1).
    * @param {string[]} lines
    * @param {number} startIndex
    * @param {Record<string, unknown> | null} frontmatter
    * @param {string} docPath
    * @param {string | null} rootDir
    * @param {string[]} violations
+   * @param {{datasetMode?: boolean, byteLength?: number}} [options]
    */
-  validateBody(lines, startIndex, frontmatter, docPath, rootDir, violations) {
+  validateBody(lines, startIndex, frontmatter, docPath, rootDir, violations, options = {}) {
+    const datasetMode = options.datasetMode === true;
+    const byteLength = options.byteLength ?? 0;
+    const inventory =
+      datasetMode && rootDir !== null ? this.getOperationalInventory(rootDir) : null;
+    const selfRelLower =
+      rootDir !== null
+        ? path.relative(rootDir, docPath).split(path.sep).join('/').toLowerCase()
+        : '';
+    const selfBaseLower = path.basename(docPath).toLowerCase();
+
     let fenceChar = '';
     let fenceLen = 0;
     let fenceOpenLine = -1;
     let h1Count = 0;
     let firstH1Text = null;
+    let specIdLineIndex = -1;
     const headings = new Set();
+    const slugCounts = new Map();
+    /** @type {Array<{level: number, title: string, slug: string, lineNo: number, lineIndex: number}>} */
+    const headingEntries = [];
+    let tocHeadingIndex = -1;
+    let inTocSection = false;
+    /** @type {Array<{target: string, lineNo: number}>} */
+    const tocLinks = [];
+    /** @type {Array<{target: string, lineNo: number}>} */
+    const bodyAnchorLinks = [];
     let previousLevel = 0;
     let paragraph = false;
 
@@ -2285,6 +2436,22 @@ export class DocumentValidator {
         if (headings.has(key)) violations.push(`Duplicate heading (line ${lineNo}).`);
         if (/[.,;:!?]$/.test(title)) violations.push(`Heading ends in punctuation (line ${lineNo}).`);
         headings.add(key);
+
+        const baseSlug = slugifyHeading(title);
+        const seenCount = slugCounts.get(baseSlug) || 0;
+        const slug = seenCount === 0 ? baseSlug : `${baseSlug}-${seenCount}`;
+        slugCounts.set(baseSlug, seenCount + 1);
+        headingEntries.push({level, title, slug, lineNo, lineIndex: i});
+
+        if (level === 2 && title === 'Contents') {
+          if (tocHeadingIndex === -1) {
+            tocHeadingIndex = i;
+          }
+          inTocSection = true;
+        } else if (level <= 2 && inTocSection) {
+          inTocSection = false;
+        }
+
         if (level === 1 && ++h1Count === 1) {
           firstH1Text = title;
           if (previousLevel) violations.push(`H1 must precede lower-level headings (line ${lineNo}).`);
@@ -2292,6 +2459,8 @@ export class DocumentValidator {
           while (next < lines.length && !lines[next].trim()) next += 1;
           if (!/^\*\*Specification ID:\*\* `[A-Z][A-Z0-9-]*@[a-z][a-z0-9-]*`\.$/.test(lines[next] || '')) {
             violations.push('Expected a Specification ID on the first nonblank line after H1.');
+          } else {
+            specIdLineIndex = next;
           }
         }
         previousLevel = level;
@@ -2301,7 +2470,12 @@ export class DocumentValidator {
       }
       paragraph = !heading && !!line.trim() && !/^ {0,3}(?:[-+*] +|>|\||[0-9]+[.)] +)/.test(line);
       const strippedCode = this.stripInlineCodeSpans(line);
-      if (/<(?:!--|!\[CDATA\[|![A-Z]|[?]|\/?[A-Za-z][\w-]*(?=[\s/>]))/.test(strippedCode)) {
+      const isDatasetMapMarker =
+        !datasetMode && (line === DATASET_MAP_BEGIN || line === DATASET_MAP_END);
+      if (
+        !isDatasetMapMarker &&
+        /<(?:!--|!\[CDATA\[|![A-Z]|[?]|\/?[A-Za-z][\w-]*(?=[\s/>]))/.test(strippedCode)
+      ) {
         violations.push(`Raw HTML is prohibited (line ${lineNo}).`);
       }
       if (TEMPLATE_DELIM_RE.test(strippedCode)) {
@@ -2311,11 +2485,79 @@ export class DocumentValidator {
       }
 
       if (/<file:[^ >]*>/i.test(strippedCode)) violations.push(`Absolute file link (line ${lineNo}).`);
+      let lineReportedTraversal = false;
       for (const target of this.extractLinkTargets(strippedCode)) {
         if (/^(?:\/|file:)/i.test(target)) {
           violations.push(`Absolute file link (line ${lineNo}).`);
+        } else if (datasetMode) {
+          if (inTocSection) {
+            tocLinks.push({target, lineNo});
+          }
+          if (target.startsWith('#')) {
+            if (!inTocSection) {
+              bodyAnchorLinks.push({target, lineNo});
+            }
+          } else if (!/^(?:https?:\/\/|mailto:)/i.test(target)) {
+            const cleanTarget = target.split('#')[0].split('?')[0];
+            if (target.includes('../') || /(?:^|\/)\.\.(?:\/|$)/.test(cleanTarget)) {
+              violations.push(
+                `Path traversal link "${target}" is prohibited in operational dataset mode (line ${lineNo}).`,
+              );
+              lineReportedTraversal = true;
+            } else if (/\.md$/i.test(cleanTarget)) {
+              violations.push(
+                `Cross-document Markdown link "${target}" is prohibited in operational dataset mode (line ${lineNo}).`,
+              );
+            } else {
+              violations.push(
+                `Relative file link "${target}" is prohibited in operational dataset mode (line ${lineNo}).`,
+              );
+            }
+          }
         } else if (rootDir !== null) {
           this.validateRelativeLink(target, docPath, rootDir, lineNo, violations);
+        }
+      }
+
+      if (datasetMode) {
+        if (!lineReportedTraversal && line.includes('../')) {
+          violations.push(
+            `Path traversal "../" is prohibited in operational dataset mode (line ${lineNo}).`,
+          );
+        }
+        if (inventory !== null) {
+          const seenTokens = new Set();
+          const mdMentionRe = /(?:[A-Za-z0-9._-]+\/)*([A-Za-z0-9._-]+\.md)\b/gi;
+          let match;
+          while ((match = mdMentionRe.exec(line)) !== null) {
+            const prefix = line.slice(0, match.index);
+            if (/https?:\/\/[^\s)"'`<>]*$/i.test(prefix)) {
+              continue;
+            }
+            const fullToken = match[0];
+            const baseToken = match[1];
+            const fullLower = fullToken.toLowerCase();
+            const baseLower = baseToken.toLowerCase();
+            if (seenTokens.has(fullLower)) {
+              continue;
+            }
+            let isSibling = false;
+            if (inventory.relPaths.has(fullLower) && fullLower !== selfRelLower) {
+              isSibling = true;
+            } else if (inventory.basenames.has(baseLower)) {
+              if (baseLower !== selfBaseLower) {
+                isSibling = true;
+              } else if (fullToken.includes('/') && !selfRelLower.endsWith(fullLower)) {
+                isSibling = true;
+              }
+            }
+            if (isSibling) {
+              seenTokens.add(fullLower);
+              violations.push(
+                `Reference to sibling operational document "${fullToken}" is prohibited in operational dataset mode (line ${lineNo}).`,
+              );
+            }
+          }
         }
       }
     }
@@ -2336,6 +2578,79 @@ export class DocumentValidator {
       violations.push(
         `Document H1 "${firstH1Text}" does not match frontmatter title "${frontmatter.title}".`,
       );
+    }
+
+    if (datasetMode) {
+      const allSlugs = new Set(headingEntries.map((h) => h.slug));
+      const tocValidSlugs = new Set(
+        headingEntries
+          .filter((h) => (h.level === 2 || h.level === 3) && h.lineIndex !== tocHeadingIndex)
+          .map((h) => h.slug),
+      );
+      const contentH2Entries = headingEntries.filter(
+        (h) => h.level === 2 && h.lineIndex !== tocHeadingIndex,
+      );
+      const requiresToc =
+        byteLength > DATASET_TOC_BYTE_THRESHOLD ||
+        lines.length > DATASET_TOC_LINE_THRESHOLD;
+
+      if (tocHeadingIndex === -1) {
+        if (requiresToc) {
+          violations.push(
+            `Operational dataset document exceeds ${DATASET_TOC_BYTE_THRESHOLD} bytes or ${DATASET_TOC_LINE_THRESHOLD} lines (${byteLength} bytes, ${lines.length} lines) and requires a "## Contents" section immediately after Specification ID.`,
+          );
+        }
+      } else {
+        if (specIdLineIndex >= 0) {
+          let firstAfterSpec = specIdLineIndex + 1;
+          while (firstAfterSpec < lines.length && !lines[firstAfterSpec].trim()) {
+            firstAfterSpec += 1;
+          }
+          if (firstAfterSpec !== tocHeadingIndex) {
+            violations.push(
+              `"## Contents" must appear immediately after the Specification ID line (found at line ${tocHeadingIndex + 1}).`,
+            );
+          }
+        }
+        if (tocLinks.length === 0) {
+          violations.push(
+            '"## Contents" section must contain at least one local #anchor link.',
+          );
+        }
+        const coveredAnchors = new Set();
+        for (const link of tocLinks) {
+          if (!link.target.startsWith('#')) {
+            violations.push(
+              `"## Contents" link "${link.target}" must be a local #anchor target (line ${link.lineNo}).`,
+            );
+            continue;
+          }
+          const anchor = link.target.slice(1);
+          if (!tocValidSlugs.has(anchor)) {
+            violations.push(
+              `"## Contents" anchor "${link.target}" does not match any H2/H3 heading in this document (line ${link.lineNo}).`,
+            );
+            continue;
+          }
+          coveredAnchors.add(anchor);
+        }
+        for (const h2 of contentH2Entries) {
+          if (!coveredAnchors.has(h2.slug)) {
+            violations.push(
+              `"## Contents" is missing H2 section "${h2.title}" (#${h2.slug}).`,
+            );
+          }
+        }
+      }
+
+      for (const link of bodyAnchorLinks) {
+        const anchor = link.target.slice(1);
+        if (!allSlugs.has(anchor)) {
+          violations.push(
+            `Broken local anchor link "${link.target}" (line ${link.lineNo}).`,
+          );
+        }
+      }
     }
   }
 
@@ -2684,6 +2999,13 @@ export class CatalogManager {
         continue;
       }
 
+      if (depth === 0 && REPO_ROOT_META_FILES.has(entry.name) && st.isFile()) {
+        const gitSt = lstatOrNull(path.join(rootDir, '.git'));
+        if (gitSt !== null && !gitSt.isSymbolicLink() && gitSt.isDirectory()) {
+          continue;
+        }
+      }
+
       if (st.isDirectory()) {
         if (depth >= 3) {
           violations.push(
@@ -2981,6 +3303,322 @@ export class CatalogManager {
   }
 }
 
+/**
+ * Deterministic synthesizer and verifier for the Passive Compressed Dataset Map
+ * embedded inside an agents hub file (`<!-- BEGIN DATASET MAP -->` ...
+ * `<!-- END DATASET MAP -->`), enforcing 1:1 parity with `INDEX.csv` and the
+ * `24,000`-byte hub ceiling.
+ */
+export class DatasetMapManager {
+  /**
+   * Parses and validates `<rootDir>/INDEX.csv` and returns its sorted dataset
+   * relative paths.
+   * @param {string} rootDir
+   * @returns {{rootDir: string, indexPath: string, paths: string[]}}
+   */
+  static parseIndexPaths(rootDir) {
+    const resolvedRoot = assertRealDirectory(rootDir, 'Dataset root');
+    const indexPath = assertContainedNoSymlink(
+      resolvedRoot,
+      path.join(resolvedRoot, 'INDEX.csv'),
+      'Dataset INDEX.csv',
+    );
+    assertRealFile(indexPath, 'Dataset INDEX.csv');
+
+    let buf;
+    try {
+      buf = fs.readFileSync(indexPath);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read INDEX.csv (${indexPath}): ${reason}`);
+    }
+    const csvViolations = CatalogManager.validateCsvBuffer(buf);
+    if (csvViolations.length > 0) {
+      throw new CliError(1, `Invalid INDEX.csv (${indexPath}):`, csvViolations);
+    }
+
+    const text = UTF8_DECODER.decode(buf);
+    const records = text.slice(0, -2).split('\r\n');
+    const paths = [];
+    const seen = new Set();
+    const violations = [];
+
+    for (let idx = 1; idx < records.length; idx += 1) {
+      const fields = CatalogManager.parseCsvRecord(records[idx]);
+      if (fields === null || fields.length !== CATALOG_HEADER.length) {
+        violations.push(`INDEX.csv row ${idx + 1} is malformed.`);
+        continue;
+      }
+      const relPath = fields[2];
+      if (
+        !relPath ||
+        relPath.startsWith('/') ||
+        relPath.includes('..') ||
+        !relPath.includes('/') ||
+        !relPath.endsWith('.md')
+      ) {
+        violations.push(`INDEX.csv row ${idx + 1} has invalid dataset path "${relPath}".`);
+        continue;
+      }
+      if (seen.has(relPath)) {
+        violations.push(`INDEX.csv contains duplicate dataset path "${relPath}".`);
+        continue;
+      }
+      seen.add(relPath);
+      paths.push(relPath);
+    }
+    if (violations.length > 0) {
+      throw new CliError(1, `Invalid dataset paths in ${indexPath}:`, violations);
+    }
+    paths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return {rootDir: resolvedRoot, indexPath, paths};
+  }
+
+  /**
+   * Renders the deterministic delimited Passive Compressed Dataset Map block
+   * in compact directory-grouped format (`|<dir>:{<file1>,<file2>}`).
+   * @param {string[]} paths
+   * @returns {{block: string, dirCount: number, entryCount: number}}
+   */
+  static renderMapBlock(paths) {
+    /** @type {Map<string, string[]>} */
+    const groups = new Map();
+    for (const relPath of paths) {
+      const slash = relPath.lastIndexOf('/');
+      const dir = relPath.slice(0, slash);
+      const file = relPath.slice(slash + 1);
+      let list = groups.get(dir);
+      if (!list) {
+        list = [];
+        groups.set(dir, list);
+      }
+      list.push(file);
+    }
+    const dirs = [...groups.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const mapLines = dirs.map((dir) => {
+      const files = groups.get(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      return `|${dir}:{${files.join(',')}}`;
+    });
+    const blockLines =
+      mapLines.length > 0
+        ? [DATASET_MAP_BEGIN, '', '```text', ...mapLines, '```', '', DATASET_MAP_END]
+        : [DATASET_MAP_BEGIN, '', '```text', '```', '', DATASET_MAP_END];
+    return {
+      block: blockLines.join('\n'),
+      dirCount: dirs.length,
+      entryCount: paths.length,
+    };
+  }
+
+  /**
+   * Extracts dataset paths encoded inside an existing map block for drift reporting.
+   * @param {string} blockText
+   * @returns {Set<string>}
+   */
+  static extractPathsFromMapBlock(blockText) {
+    const found = new Set();
+    for (const line of blockText.split('\n')) {
+      const match = /^\|([^:]+):\{([^}]*)\}$/.exec(line);
+      if (!match) continue;
+      const dir = match[1];
+      const filesRaw = match[2].trim();
+      if (!filesRaw) continue;
+      for (const file of filesRaw.split(',')) {
+        if (file.length > 0) {
+          found.add(`${dir}/${file}`);
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Reads and validates an agents file as UTF-8 LF text without BOM/NUL/CR.
+   * @param {string} filePath
+   * @returns {{resolvedPath: string, buf: Buffer, text: string, lines: string[], stat: fs.BigIntStats}}
+   */
+  static readAgentsFile(filePath) {
+    const resolvedPath = assertRealFile(filePath, 'Agents file');
+    const stat = fs.lstatSync(resolvedPath, {bigint: true});
+    let buf;
+    try {
+      buf = fs.readFileSync(resolvedPath);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read agents file (${resolvedPath}): ${reason}`);
+    }
+    if (buf.length === 0) {
+      throw new CliError(1, `Agents file is empty: ${resolvedPath}`);
+    }
+    if (buf.length > MAX_FILE_BYTES) {
+      throw new CliError(1, `Agents file exceeds ${MAX_FILE_BYTES} bytes: ${resolvedPath}`);
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      throw new CliError(1, `Agents file must not contain a UTF-8 BOM: ${resolvedPath}`);
+    }
+    if (buf.includes(0x00)) {
+      throw new CliError(1, `Agents file must not contain NUL bytes: ${resolvedPath}`);
+    }
+    let text;
+    try {
+      text = UTF8_DECODER.decode(buf);
+    } catch {
+      throw new CliError(1, `Agents file is not valid UTF-8: ${resolvedPath}`);
+    }
+    if (text.includes('\r')) {
+      throw new CliError(1, `Agents file must use LF line endings only: ${resolvedPath}`);
+    }
+    const normalized = text.endsWith('\n') ? text.slice(0, -1) : text;
+    const lines = normalized.length === 0 ? [] : normalized.split('\n');
+    return {resolvedPath, buf, text, lines, stat};
+  }
+
+  /**
+   * Locates the unique delimited dataset map marker pair inside `lines`.
+   * @param {string[]} lines
+   * @returns {{beginIndex: number, endIndex: number, error: string | null}}
+   */
+  static locateMapBlock(lines) {
+    const beginIndices = [];
+    const endIndices = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i] === DATASET_MAP_BEGIN) {
+        beginIndices.push(i);
+      } else if (lines[i] === DATASET_MAP_END) {
+        endIndices.push(i);
+      }
+    }
+    if (beginIndices.length === 0 || endIndices.length === 0) {
+      return {
+        beginIndex: -1,
+        endIndex: -1,
+        error: `Missing required map delimiters "${DATASET_MAP_BEGIN}" and "${DATASET_MAP_END}".`,
+      };
+    }
+    if (beginIndices.length > 1 || endIndices.length > 1) {
+      return {
+        beginIndex: -1,
+        endIndex: -1,
+        error: `Duplicate dataset map delimiters found (begin: ${beginIndices.length}, end: ${endIndices.length}).`,
+      };
+    }
+    if (beginIndices[0] >= endIndices[0]) {
+      return {
+        beginIndex: -1,
+        endIndex: -1,
+        error: `Dataset map delimiter "${DATASET_MAP_BEGIN}" must precede "${DATASET_MAP_END}".`,
+      };
+    }
+    return {beginIndex: beginIndices[0], endIndex: endIndices[0], error: null};
+  }
+
+  /**
+   * Synthesizes and atomically writes the Passive Compressed Dataset Map into
+   * `agentsFile` while enforcing the 24,000-byte ceiling.
+   * @param {string} agentsFile
+   * @param {string} rootDir
+   * @returns {{agentsPath: string, entryCount: number, dirCount: number, bytes: number}}
+   */
+  writeMap(agentsFile, rootDir) {
+    const fileData = DatasetMapManager.readAgentsFile(agentsFile);
+    assertNoWorldWrite(path.dirname(fileData.resolvedPath), 'Agents file directory');
+    assertNoWorldWrite(fileData.resolvedPath, 'Agents file');
+
+    const indexData = DatasetMapManager.parseIndexPaths(rootDir);
+    const rendered = DatasetMapManager.renderMapBlock(indexData.paths);
+    const located = DatasetMapManager.locateMapBlock(fileData.lines);
+    if (located.error !== null) {
+      throw new CliError(1, `Cannot write dataset map into ${fileData.resolvedPath}:`, [located.error]);
+    }
+
+    const updatedLines = [
+      ...fileData.lines.slice(0, located.beginIndex),
+      ...rendered.block.split('\n'),
+      ...fileData.lines.slice(located.endIndex + 1),
+    ];
+    const payload = Buffer.from(`${updatedLines.join('\n')}\n`, 'utf8');
+    if (payload.length > MAX_AGENTS_MAP_FILE_BYTES) {
+      throw new CliError(
+        1,
+        `Updated agents file exceeds maximum size of ${MAX_AGENTS_MAP_FILE_BYTES} bytes (${payload.length} bytes): ${fileData.resolvedPath}`,
+      );
+    }
+
+    const existingMode = Number(fileData.stat.mode & 0o777n);
+    new CatalogManager().atomicWriteFile(
+      path.dirname(fileData.resolvedPath),
+      fileData.resolvedPath,
+      payload,
+      existingMode,
+      fileData.stat,
+    );
+    return {
+      agentsPath: fileData.resolvedPath,
+      entryCount: rendered.entryCount,
+      dirCount: rendered.dirCount,
+      bytes: payload.length,
+    };
+  }
+
+  /**
+   * Verifies that `agentsFile` is within the 24,000-byte ceiling and that its
+   * Passive Compressed Dataset Map matches `<rootDir>/INDEX.csv` 1:1.
+   * @param {string} agentsFile
+   * @param {string} rootDir
+   * @returns {{agentsPath: string, entryCount: number, dirCount: number, bytes: number}}
+   */
+  checkMap(agentsFile, rootDir) {
+    const fileData = DatasetMapManager.readAgentsFile(agentsFile);
+    const indexData = DatasetMapManager.parseIndexPaths(rootDir);
+    const rendered = DatasetMapManager.renderMapBlock(indexData.paths);
+    const violations = [];
+
+    if (fileData.buf.length > MAX_AGENTS_MAP_FILE_BYTES) {
+      violations.push(
+        `Agents file exceeds maximum size of ${MAX_AGENTS_MAP_FILE_BYTES} bytes (${fileData.buf.length} bytes).`,
+      );
+    }
+
+    const located = DatasetMapManager.locateMapBlock(fileData.lines);
+    if (located.error !== null) {
+      violations.push(located.error);
+    } else {
+      const actualBlock = fileData.lines
+        .slice(located.beginIndex, located.endIndex + 1)
+        .join('\n');
+      if (actualBlock !== rendered.block) {
+        const expectedSet = new Set(indexData.paths);
+        const actualSet = DatasetMapManager.extractPathsFromMapBlock(actualBlock);
+        const missing = indexData.paths.filter((p) => !actualSet.has(p));
+        const extra = [...actualSet].filter((p) => !expectedSet.has(p)).sort();
+        if (missing.length > 0) {
+          violations.push(`Dataset map is missing ${missing.length} INDEX.csv path(s): ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', ...' : ''}.`);
+        }
+        if (extra.length > 0) {
+          violations.push(`Dataset map has ${extra.length} stale path(s) absent from INDEX.csv: ${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ', ...' : ''}.`);
+        }
+        violations.push(
+          `Dataset map block does not match canonical INDEX.csv output (${rendered.entryCount} document(s)). Run --write-map ${fileData.resolvedPath} --root ${indexData.rootDir}.`,
+        );
+      }
+    }
+
+    if (violations.length > 0) {
+      throw new CliError(
+        1,
+        `Dataset map verification failed for ${fileData.resolvedPath}:`,
+        violations,
+      );
+    }
+    return {
+      agentsPath: fileData.resolvedPath,
+      entryCount: rendered.entryCount,
+      dirCount: rendered.dirCount,
+      bytes: fileData.buf.length,
+    };
+  }
+}
+
 /** Selects live structured blocks, ignoring examples nested inside other fences. */
 function modeDecisions(blob, filename, workspace, destination) {
   const text = UTF8_DECODER.decode(blob);
@@ -3164,7 +3802,9 @@ export class CliRunner {
       '  node doc-creator.node.mjs --version | -V',
       '  node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
       '  node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]',
-      '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '    Enforces operational dataset rules (zero cross-references, ## Contents TOC above 10 KiB or 80 lines, 30 KiB ceiling)',
+      '    automatically when --root is doc-operations, doc-requests, or contains INDEX.csv, or when --dataset-mode is set.',
       '  node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]',
       '    Read UTF-8 stdin. Relative destinations use --root or the explicit workspace. --revise selects an existing file.',
       '    For --mode 0640, supply a committed Markdown decision log or phase report relative to --workspace.',
@@ -3172,6 +3812,10 @@ export class CliRunner {
       '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
       '  node doc-creator.node.mjs --check-index --root <dir>',
       '  node doc-creator.node.mjs --write-index --root <dir>',
+      '  node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>',
+      '  node doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>',
+      '    Synthesize or verify the delimited Passive Compressed Dataset Map (<!-- BEGIN DATASET MAP --> ... <!-- END DATASET MAP -->)',
+      '    against <dataset-root>/INDEX.csv while enforcing the 24,000-byte ceiling on <agents-file>.',
       '',
       'Exit codes:',
       '  0  Success',
@@ -3230,6 +3874,7 @@ export class CliRunner {
 
     let mode = null;
     let revise = false;
+    let datasetMode = false;
     let exception = null;
     let fileMode = null;
     let configDir = null;
@@ -3332,6 +3977,16 @@ export class CliRunner {
         case '--write-index':
           setMode('write-index');
           break;
+        case '--check-map':
+          setMode('check-map');
+          break;
+        case '--write-map':
+          setMode('write-map');
+          break;
+        case '--dataset-mode':
+          if (datasetMode) throw new CliError(2, 'Duplicate --dataset-mode.');
+          datasetMode = true;
+          break;
         case '--config-dir':
           if (configDir !== null) {
             throw new CliError(2, 'Option --config-dir may only be provided once.');
@@ -3379,6 +4034,7 @@ export class CliRunner {
     const parsed = {
       mode,
       revise,
+      datasetMode,
       exception,
       fileMode,
       configDir,
@@ -3401,6 +4057,9 @@ export class CliRunner {
   validateModeOptions(parsed) {
     if ((parsed.revise || parsed.exception !== null || parsed.fileMode !== null) && parsed.mode !== 'write-doc') {
       throw new CliError(2, '--mode, --revise, and --exception require --write-doc.');
+    }
+    if (parsed.datasetMode && parsed.mode !== 'check-doc') {
+      throw new CliError(2, '--dataset-mode requires --check-doc.');
     }
     if ((parsed.specsRoot !== null || parsed.specsAdapter !== null || parsed.specsCatalog !== null) &&
         parsed.mode !== 'resolve-specs') {
@@ -3464,6 +4123,13 @@ export class CliRunner {
         rejectExtras({rootDir: true});
         if (parsed.rootDir === null) {
           throw new CliError(2, `--${parsed.mode} requires --root <dir>.`);
+        }
+        break;
+      case 'check-map':
+      case 'write-map':
+        rejectExtras({rootDir: true, files: true});
+        if (parsed.files.length !== 1 || parsed.rootDir === null) {
+          throw new CliError(2, `--${parsed.mode} requires one <agents-file> and --root <dataset-root>.`);
         }
         break;
       default:
@@ -3546,6 +4212,7 @@ export class CliRunner {
         const batch = validator.validateBatch(parsed.files, {
           rootDir: parsed.rootDir,
           markdownlintConfigPath: policyPath,
+          datasetMode: parsed.datasetMode,
         });
 
         for (const res of batch.results) {
@@ -3579,6 +4246,24 @@ export class CliRunner {
         const manager = new CatalogManager(new DocumentValidator(this.validatorOptions));
         const res = manager.writeIndex(parsed.rootDir);
         this.stdout(`${res.count} document(s) indexed\n`);
+        return 0;
+      }
+
+      case 'check-map': {
+        const manager = new DatasetMapManager();
+        const res = manager.checkMap(parsed.files[0], parsed.rootDir);
+        this.stdout(
+          `OK: Dataset map verified (${res.entryCount} document(s), ${res.dirCount} directory group(s), ${res.bytes} bytes) in ${res.agentsPath}\n`,
+        );
+        return 0;
+      }
+
+      case 'write-map': {
+        const manager = new DatasetMapManager();
+        const res = manager.writeMap(parsed.files[0], parsed.rootDir);
+        this.stdout(
+          `OK: Wrote dataset map (${res.entryCount} document(s), ${res.dirCount} directory group(s), ${res.bytes} bytes) to ${res.agentsPath}\n`,
+        );
         return 0;
       }
 
