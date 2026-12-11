@@ -12,6 +12,7 @@
  *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]
  *   node doc-creator.node.mjs --check-index --root <dir>
  *   node doc-creator.node.mjs --write-index --root <dir>
+ *   node doc-creator.node.mjs --check-agents <agents-file...>
  *   node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>
  *   node doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>
  */
@@ -66,7 +67,6 @@ const TOPIC_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const JSON_NUMBER_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 
 const NATIVE_SURFACE_BASENAMES = new Set([
-  'AGENTS.md',
   'PLAN.md',
 ]);
 
@@ -3617,6 +3617,161 @@ export class DatasetMapManager {
       bytes: fileData.buf.length,
     };
   }
+
+  /**
+   * Validates structural, encoding, heading-hierarchy, keyed-item syntax,
+   * section key uniqueness, zero-implicit-authority, and size-ceiling rules
+   * for native AGENTS.md files under AGENTS-MD@core and agents-md-standard.
+   * @param {string} agentsFile
+   * @returns {{agentsPath: string, lines: number, bytes: number, violations: string[]}}
+   */
+  checkAgents(agentsFile) {
+    const fileData = DatasetMapManager.readAgentsFile(agentsFile);
+    const violations = [];
+
+    if (fileData.buf.length > MAX_AGENTS_MAP_FILE_BYTES) {
+      violations.push(
+        `Agents file exceeds maximum size of ${MAX_AGENTS_MAP_FILE_BYTES} bytes (${fileData.buf.length} bytes).`,
+      );
+    }
+    if (!fileData.text.endsWith('\n') || fileData.text.endsWith('\n\n')) {
+      violations.push('Agents file must end with exactly one trailing LF.');
+    }
+    if (fileData.lines[0] === '---') {
+      violations.push(
+        'Native AGENTS.md must not begin with YAML frontmatter; begin on line 1 with a GFM H1.',
+      );
+    }
+
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let h1Count = 0;
+    let prevHeadingLevel = 0;
+    let currentSectionTitle = '(root)';
+    let currentSectionKeys = new Set();
+    let lastHeadingLine = -1;
+    let sectionHasContent = true;
+
+    for (let i = 0; i < fileData.lines.length; i += 1) {
+      const line = fileData.lines[i];
+      const lineNo = i + 1;
+
+      if (/[ \t]+$/.test(line)) {
+        violations.push(`Line ${lineNo}: trailing whitespace is prohibited.`);
+      }
+      if (!inFence && /\t/.test(line)) {
+        violations.push(`Line ${lineNo}: tab characters are prohibited outside code blocks.`);
+      }
+
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!inFence) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+        } else if (
+          marker[0] === fenceChar &&
+          marker.length >= fenceLen &&
+          !fenceMatch[2].trim()
+        ) {
+          inFence = false;
+          fenceChar = '';
+          fenceLen = 0;
+        }
+        sectionHasContent = true;
+        continue;
+      }
+      if (inFence) {
+        sectionHasContent = true;
+        continue;
+      }
+
+      if (line.trim().length === 0) {
+        continue;
+      }
+
+      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (headingMatch) {
+        if (!sectionHasContent && lastHeadingLine !== -1) {
+          violations.push(
+            `Line ${lastHeadingLine}: heading "${currentSectionTitle}" has an empty section.`,
+          );
+        }
+        const level = headingMatch[1].length;
+        if (level === 1) {
+          h1Count += 1;
+          if (lineNo !== 1) {
+            violations.push(`Line ${lineNo}: native AGENTS.md H1 must appear on line 1.`);
+          }
+        } else if (prevHeadingLevel > 0 && level > prevHeadingLevel + 1) {
+          violations.push(
+            `Line ${lineNo}: skipped heading level from H${prevHeadingLevel} to H${level}.`,
+          );
+        }
+        prevHeadingLevel = level;
+        currentSectionTitle = headingMatch[2].trim();
+        currentSectionKeys = new Set();
+        lastHeadingLine = lineNo;
+        sectionHasContent = false;
+        continue;
+      }
+
+      sectionHasContent = true;
+
+      const unorderedMatch = /^(\s*)-\s+(.*)$/.exec(line);
+      if (unorderedMatch) {
+        const body = unorderedMatch[2];
+        const keyed = /^\*\*([^*]+):\*\*\s+(.+)$/.exec(body);
+        if (!keyed) {
+          violations.push(
+            `Line ${lineNo}: unordered rule item must use "- **Key:** Value" syntax.`,
+          );
+        } else {
+          const key = keyed[1].trim();
+          if (currentSectionKeys.has(key)) {
+            violations.push(
+              `Line ${lineNo}: duplicate key "${key}" inside section "${currentSectionTitle}".`,
+            );
+          }
+          currentSectionKeys.add(key);
+        }
+        continue;
+      }
+
+      const orderedMatch = /^(\s*)\d+\.\s+(.*)$/.exec(line);
+      if (orderedMatch) {
+        const body = orderedMatch[2].trim();
+        if (body.length === 0) {
+          violations.push(`Line ${lineNo}: ordered workflow step must have a nonempty action.`);
+        } else if (/^\*\*[^*]+\*\*:/.test(body)) {
+          violations.push(
+            `Line ${lineNo}: keyed ordered step must place the colon inside bold markers (**Key:** Value).`,
+          );
+        }
+      }
+    }
+
+    if (!sectionHasContent && lastHeadingLine !== -1) {
+      violations.push(
+        `Line ${lastHeadingLine}: heading "${currentSectionTitle}" has an empty section.`,
+      );
+    }
+    if (h1Count !== 1) {
+      violations.push(`Expected exactly 1 H1 heading, found ${h1Count}.`);
+    }
+    if (!/zero implicit|grants no implicit|confers no implicit/i.test(fileData.text)) {
+      violations.push('Missing explicit zero-implicit-authority boundary declaration.');
+    }
+
+    return {
+      agentsPath: fileData.resolvedPath,
+      lines: fileData.lines.length,
+      bytes: fileData.buf.length,
+      violations,
+    };
+  }
 }
 
 /** Selects live structured blocks, ignoring examples nested inside other fences. */
@@ -3812,6 +3967,9 @@ export class CliRunner {
       '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
       '  node doc-creator.node.mjs --check-index --root <dir>',
       '  node doc-creator.node.mjs --write-index --root <dir>',
+      '  node doc-creator.node.mjs --check-agents <agents-file...>',
+      '    Validate native AGENTS.md encoding, line-1 H1 without YAML frontmatter, heading hierarchy,',
+      '    "- **Key:** Value" syntax, section key uniqueness, zero-implicit-authority clause, and 24,000-byte ceiling.',
       '  node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>',
       '  node doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>',
       '    Synthesize or verify the delimited Passive Compressed Dataset Map (<!-- BEGIN DATASET MAP --> ... <!-- END DATASET MAP -->)',
@@ -3977,6 +4135,9 @@ export class CliRunner {
         case '--write-index':
           setMode('write-index');
           break;
+        case '--check-agents':
+          setMode('check-agents');
+          break;
         case '--check-map':
           setMode('check-map');
           break;
@@ -4125,6 +4286,12 @@ export class CliRunner {
           throw new CliError(2, `--${parsed.mode} requires --root <dir>.`);
         }
         break;
+      case 'check-agents':
+        rejectExtras({files: true});
+        if (parsed.files.length === 0) {
+          throw new CliError(2, '--check-agents requires at least one <agents-file> argument.');
+        }
+        break;
       case 'check-map':
       case 'write-map':
         rejectExtras({rootDir: true, files: true});
@@ -4246,6 +4413,32 @@ export class CliRunner {
         const manager = new CatalogManager(new DocumentValidator(this.validatorOptions));
         const res = manager.writeIndex(parsed.rootDir);
         this.stdout(`${res.count} document(s) indexed\n`);
+        return 0;
+      }
+
+      case 'check-agents': {
+        const manager = new DatasetMapManager();
+        let hasViolations = false;
+        for (const fileArg of parsed.files) {
+          const res = manager.checkAgents(fileArg);
+          if (res.violations.length === 0) {
+            this.stdout(
+              `OK: ${res.agentsPath} (${res.lines} lines, ${res.bytes} bytes)\n`,
+            );
+          } else {
+            hasViolations = true;
+            this.stderr(`FAIL: ${res.agentsPath}\n`);
+            for (const msg of res.violations) {
+              this.stderr(`  - ${msg}\n`);
+            }
+          }
+        }
+        const summary = `Checked ${parsed.files.length} agents file(s): ${hasViolations ? 'fail' : 'pass'}\n`;
+        if (hasViolations) {
+          this.stderr(summary);
+          return 1;
+        }
+        this.stdout(summary);
         return 0;
       }
 

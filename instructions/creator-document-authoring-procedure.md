@@ -128,6 +128,7 @@ node <doc-creator-root>/scripts/doc-creator.node.mjs --write-doc <dest> [--root 
 node <doc-creator-root>/scripts/doc-creator.node.mjs --check-doc <file...> --root <containment-root> [--dataset-mode] [--workspace <dir>] [--markdownlint-config <policy>]
 node <doc-creator-root>/scripts/doc-creator.node.mjs --write-index --root <staging-root>
 node <doc-creator-root>/scripts/doc-creator.node.mjs --check-index --root <staging-root>
+node <doc-creator-root>/scripts/doc-creator.node.mjs --check-agents <agents-file...>
 node <doc-creator-root>/scripts/doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>
 node <doc-creator-root>/scripts/doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>
 ```
