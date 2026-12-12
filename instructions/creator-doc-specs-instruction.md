@@ -14,11 +14,12 @@ topics:
 use_when:
   - "An author executing the governing document authoring procedure must discover and bind a specification from the configured catalog."
   - "Multiple candidate document specifications overlap and require progressive disambiguation before loading full specification bodies."
-  - "A reviewer is verifying missing-specification holds, metadata purity obligations, projection rules, or operational staging eligibility."
+  - "A reviewer is verifying an authored document deliverable for missing-specification holds, metadata purity obligations, projection rules, or operational staging eligibility."
 not_for:
   - "Orchestrating the overall specification-agnostic document authoring workflow, Markdown formatting rules, or file writing."
   - "Creating, editing, refactoring, or maintaining specifications inside the read-only specification collection."
   - "Governing configuration file schemas, override precedence, or architectural layer boundaries."
+  - "Read-only lookups, audits, or map and catalog checks over existing documentation where no document deliverable is being authored."
 ---
 
 # Document specification catalog adapter instruction
@@ -87,7 +88,7 @@ Apply these binding `doc-specs` rules during `DSI-05`:
     - `use_when`: Sequence of `2` to `6` neutral task conditions describing when a reader or agent should select the document.
     - `not_for`: Conditional sequence of `1` to `5` grounded exclusions; MUST be omitted completely when empty rather than written as an empty array.
 1. **Semantic purity (`FM-02`):** Frontmatter values MUST exclude internal rule or specification identifiers, version strings, commit hashes, filesystem paths, filenames or file extensions, build metadata, and unresolved template delimiters. Scope boundaries, triggers, authority, maintenance ownership, and specification provenance belong strictly in the document body (while dataset-level changelog/VCS versioning and declared default maintainer MAY be inherited when governed inside a unified operational dataset).
-1. **Specification provenance marker (`Specification ID`):** Every standalone or supported native-surface document created from `doc-specs` MUST include a brief body marker identifying the bound specification's exact `Specification ID` extracted in `DSI-04`, formatted verbatim as ``**Specification ID:** `<SPEC-ID>`.`` (for example, ``**Specification ID:** `GUIDE@core`.``). Place this marker as a single standalone line immediately below the document's single GFM H1 heading, separated by single blank lines above and below. Never place the `Specification ID` inside YAML frontmatter (preserving `FM-02`).
+1. **Specification provenance marker (`Specification ID`):** For standalone and `FM-01` native-surface projections (`PLAN.md`), every document created from `doc-specs` MUST include a brief body marker identifying the bound specification's exact `Specification ID` extracted in `DSI-04`, formatted verbatim as ``**Specification ID:** `<SPEC-ID>`.`` (for example, ``**Specification ID:** `GUIDE@core`.``). Place this marker as a single standalone line immediately below the document's single GFM H1 heading, separated by single blank lines above and below. Never place the `Specification ID` inside YAML frontmatter (preserving `FM-02`). Frontmatter-free external native contracts (`AGENTS.md`, `README.md`, `CHANGELOG.md`, `SKILL.md`, `LICENSE.md`) follow their own projection rules.
 1. **Required, Conditional, and Optional semantics:**
     - **Required** content MUST appear in every finished document of that type.
     - **Conditional** content MUST appear whenever its stated predicate holds and SHOULD be omitted (or explicitly attested only when required by the specification) when the predicate does not hold.
