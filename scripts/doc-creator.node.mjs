@@ -2050,18 +2050,50 @@ export class DocumentValidator {
    * @returns {string[]}
    */
   runMarkdownlint(binPath, policyPath, content, displayPath) {
-    const proc = spawnSync(
-      binPath,
-      ['--config', policyPath, '--no-globs', '-'],
-      {
-        input: content,
+    let stdinFd = null;
+    try {
+      const fd = fs.openSync(
+        displayPath,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+      );
+      try {
+        if (fs.fstatSync(fd).isFile()) {
+          stdinFd = fd;
+        } else {
+          fs.closeSync(fd);
+        }
+      } catch (err) {
+        fs.closeSync(fd);
+        throw err;
+      }
+    } catch {
+      stdinFd = null;
+    }
+
+    let proc;
+    try {
+      const spawnOptions = {
         encoding: 'utf8',
         timeout: this.timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         shell: false,
         windowsHide: true,
-      },
-    );
+      };
+      if (stdinFd !== null) {
+        spawnOptions.stdio = [stdinFd, 'pipe', 'pipe'];
+      } else {
+        spawnOptions.input = content;
+      }
+      proc = spawnSync(
+        binPath,
+        ['--config', policyPath, '--no-globs', '-'],
+        spawnOptions,
+      );
+    } finally {
+      if (stdinFd !== null) {
+        fs.closeSync(stdinFd);
+      }
+    }
 
     if (proc.error) {
       throw new CliError(
