@@ -6,9 +6,9 @@ This file declares uniform non-secret authoring, attribution, documentary, brand
 
 - **Precedence:** Resolve defaults in strict order `Explicit task instruction > Workspace override (<workspace>/.agents/doc-creator/config/settings.md) > Host settings (<doc-creator-root>/config/settings.md)`.
 - **Zero Secrets:** Store zero passwords, API tokens, private keys, certificates, credentials, volatile tool versions, or hardcoded user-home paths here.
-- **Opt-In Branding:** Do not emit `brand.ascii`, `brand.tagline`, or `brand.website` unless explicitly requested by the user or mandated by an active convention.
+- **Opt-In Branding:** Do not emit `brand.ascii`, `brand.tagline`, or `brand.website` unless explicitly requested by the user or mandated by an active convention (such as a first-party repository-root `README.md` without an explicit opt-out).
 - **Rights Preservation:** Never overwrite existing or third-party copyright holders, years, notices, or licenses.
-- **Local License Templates:** Store optional verbatim SPDX license files under `config/licenses/<SPDX-ID>`.
+- **License Templates:** Store verbatim SPDX license templates under `config/licenses/<SPDX-ID>`.
 
 ## Organization and Branding
 

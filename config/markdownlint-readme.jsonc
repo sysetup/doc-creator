@@ -1,0 +1,141 @@
+{
+  "config": {
+    "default": false,
+    "MD001": true,
+    "MD003": {
+      "style": "atx"
+    },
+    "MD004": {
+      "style": "dash"
+    },
+    "MD005": true,
+    "MD007": {
+      "indent": 4
+    },
+    "MD009": {
+      "br_spaces": 0,
+      "code_blocks": false,
+      "strict": true
+    },
+    "MD010": {
+      "code_blocks": true
+    },
+    "MD011": true,
+    "MD012": {
+      "maximum": 1
+    },
+    "MD013": false,
+    "MD014": true,
+    "MD018": true,
+    "MD019": true,
+    "MD020": true,
+    "MD021": true,
+    "MD022": {
+      "lines_above": 1,
+      "lines_below": 1
+    },
+    "MD023": true,
+    "MD024": {
+      "siblings_only": true
+    },
+    "MD025": {
+      "level": 1,
+      "front_matter_title": ""
+    },
+    "MD026": true,
+    "MD027": true,
+    "MD028": true,
+    "MD029": {
+      "style": "one"
+    },
+    "MD030": {
+      "ul_single": 1,
+      "ol_single": 1,
+      "ul_multi": 1,
+      "ol_multi": 1
+    },
+    "MD031": {
+      "list_items": true
+    },
+    "MD032": true,
+    "MD033": {
+      "allowed_elements": [
+        "details",
+        "summary",
+        "picture",
+        "source",
+        "img",
+        "p",
+        "div"
+      ]
+    },
+    "MD034": true,
+    "MD035": {
+      "style": "---"
+    },
+    "MD036": true,
+    "MD037": true,
+    "MD038": true,
+    "MD039": true,
+    "MD040": true,
+    "MD041": {
+      "level": 1,
+      "front_matter_title": "",
+      "allow_preamble": false
+    },
+    "MD042": true,
+    "MD045": true,
+    "MD046": {
+      "style": "fenced"
+    },
+    "MD047": true,
+    "MD048": {
+      "style": "backtick"
+    },
+    "MD049": {
+      "style": "asterisk"
+    },
+    "MD050": {
+      "style": "asterisk"
+    },
+    "MD051": true,
+    "MD052": {
+      "shortcut_syntax": true,
+      "ignored_labels": [
+        "!note",
+        "!tip",
+        "!important",
+        "!warning",
+        "!caution"
+      ]
+    },
+    "MD053": {
+      "ignored_definitions": []
+    },
+    "MD054": {
+      "autolink": true,
+      "inline": true,
+      "full": true,
+      "collapsed": false,
+      "shortcut": false,
+      "url_inline": false
+    },
+    "MD055": {
+      "style": "leading_and_trailing"
+    },
+    "MD056": true,
+    "MD058": true,
+    "MD059": true,
+    "MD060": {
+      "style": "compact",
+      "aligned_delimiter": false
+    }
+  },
+  "fix": false,
+  "gitignore": false,
+  "globs": [],
+  "ignores": [],
+  "noInlineConfig": true,
+  "noBanner": true,
+  "noProgress": true
+}

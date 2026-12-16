@@ -5,6 +5,4 @@ Thumbs.db
 *~
 .agent-tmp/
 config/settings.md
-config/licenses/
-config/markdownlint*.jsonc
 instructions/custom-*.md

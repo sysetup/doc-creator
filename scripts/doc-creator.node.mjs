@@ -8,7 +8,9 @@
  *   node doc-creator.node.mjs --version
  *   node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
  *   node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]
- *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
+ *   node doc-creator.node.mjs --find-spec [--id <spec-id>] [--family <family>] [--query <text>] [--limit <n>] [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>] [<query...>]
+ *   node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--operational-root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
+ *   node doc-creator.node.mjs --check-markdown <file...> [--profile <default|readme>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
  *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]
  *   node doc-creator.node.mjs --check-index --root <dir>
  *   node doc-creator.node.mjs --write-index --root <dir>
@@ -24,7 +26,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 /** First-party semantic version of the Layer-1 CLI. */
-export const VERSION = '1.0.0';
+export const VERSION = '2.0.0';
 
 /** Maximum regular file size accepted for YAML and Markdown inputs (1 MiB). */
 export const MAX_FILE_BYTES = 1048576;
@@ -57,8 +59,53 @@ const DEFAULT_SPECS_ROOT = '../doc-specs';
 const DEFAULT_SPECS_ADAPTER = 'instructions/creator-doc-specs-instruction.md';
 const DEFAULT_SPECS_CATALOG = 'INDEX.csv';
 const DEFAULT_OUTPUT_MODE = '0600';
-const DEFAULT_AUTHORITY_ROLE = 'Documentation Authority';
-const DEFAULT_REVIEW_CYCLE_MONTHS = 12;
+const DEFAULT_FIND_SPEC_LIMIT = 10;
+const MAX_FIND_SPEC_LIMIT = 50;
+
+/** Closed 19-key schema required in primary `config/settings.md` (CPS-003). */
+export const REQUIRED_SETTINGS_KEYS = Object.freeze([
+  'brand.ascii',
+  'brand.tagline',
+  'brand.website',
+  'developer.author',
+  'developer.license',
+  'developer.organization',
+  'developer.role',
+  'document.classification',
+  'document.date_format',
+  'document.id_prefix',
+  'document.review_cycle_months',
+  'document.timestamp_format',
+  'host.alias',
+  'host.timezone',
+  'maintainer.actor',
+  'maintainer.id',
+  'maintainer.name',
+  'maintainer.role',
+  'organization',
+]);
+const REQUIRED_SETTINGS_KEY_SET = new Set(REQUIRED_SETTINGS_KEYS);
+
+const MARKDOWN_PROFILES = Object.freeze({
+  default: 'markdownlint.jsonc',
+  readme: 'markdownlint-readme.jsonc',
+});
+
+const SPECS_CATALOG_HEADER = Object.freeze(['family', 'type', 'title', 'path', 'summary']);
+const SPECS_CATALOG_HEADER_LINE = SPECS_CATALOG_HEADER.join(',');
+
+const EXTERNAL_STANDARD_PREFIXES = new Set([
+  'AES', 'ANSI', 'ASCII', 'BCP', 'CIS', 'CVE', 'CWE', 'DOC', 'EXAMPLE', 'FIPS',
+  'HTTP', 'HTTPS', 'IEC', 'IEEE', 'ISO', 'LATIN', 'MIME', 'NIST', 'PEP', 'PKCS',
+  'POSIX', 'PSR', 'RFC', 'RSA', 'SHA', 'SHA1', 'SHA2', 'SHA3', 'SPDX', 'SSH',
+  'TLS', 'UTF', 'UTF8', 'UTF16', 'UTF32', 'WCAG',
+]);
+
+const BODY_RULE_ID_RE = /\b([A-Z]{2,6}\d?|[A-Z]\d)-(\d{2,4})\b/g;
+const BODY_RULE_DEF_RE =
+  /^(?:\|\s*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?(?:\s[^|]*)?\||\s*(?:-|\d+\.)\s+\*\*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?|^#{2,6}\s+.*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?)/;
+const MARKDOWNLINT_DIRECTIVE_RE =
+  /<!--\s*markdownlint-(?:disable|enable|configure-file|capture|restore)\b/i;
 
 const OCTAL_MODE_RE = /^06[04]0$/;
 const DIR_SEGMENT_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+){0,3}$/;
@@ -95,7 +142,7 @@ const CATALOG_HEADER_LINE = CATALOG_HEADER.join(',');
 const TEMPLATE_DELIM_RE = /(?:\{\{|\}\}|\{%|%\})/;
 const SPEC_ID_RE = /\b[A-Z][A-Z0-9-]*@[a-z][a-z0-9-]*\b/;
 const INTERNAL_RULE_ID_RE =
-  /(?!\b(?:SHA|AES|UTF|ISO|IEC|IEEE|RFC|TLS|SSH|RSA|ANSI|NIST|FIPS|CVE|CWE)-)\b(?:[A-Z]{2,6}-\d{2,4}|[A-Z]\d-\d{3}|MD\d{3})\b/;
+  /(?!\b(?:SHA|AES|UTF|ISO|IEC|IEEE|RFC|TLS|SSH|RSA|ANSI|NIST|FIPS|CVE|CWE)-)\b(?:[A-Z]{2,6}\d?-\d{2,4}|[A-Z]\d-\d{3}|MD\d{3})\b/;
 const VERSION_STRING_RE =
   /\bv\d+(?:\.\d+)*\b|\b\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?\b|\b(?:version|edition|revision)\s+\d+(?:\.\d+)*\b/i;
 const HASH_FULL_RE = /\b[0-9a-f]{40,64}\b/i;
@@ -279,6 +326,19 @@ function assertNoSymlinkFromCommonAncestor(originDir, targetPath, label) {
 }
 
 /**
+ * Checks every path segment from the filesystem root down to `targetPath`
+ * to reject symlinked ancestors or targets.
+ * @param {string} targetPath
+ * @param {string} label
+ * @returns {string}
+ */
+function assertNoSymlinkPath(targetPath, label) {
+  const resolved = path.resolve(targetPath);
+  assertNoSymlinkFromCommonAncestor(path.parse(resolved).root, resolved, label);
+  return resolved;
+}
+
+/**
  * Checks whether a value is a plain key-value object.
  * @param {unknown} value
  * @returns {boolean}
@@ -311,7 +371,7 @@ export class StrictYamlParser {
   /**
    * Parses strict YAML text into plain JS values.
    * @param {string} text
-   * @param {{allowDocumentStart?: boolean, controlPanel?: boolean}} [options]
+   * @param {{allowDocumentStart?: boolean}} [options]
    * @returns {unknown}
    */
   static parse(text, options = {}) {
@@ -321,11 +381,10 @@ export class StrictYamlParser {
 
   /**
    * @param {string} text
-   * @param {{allowDocumentStart?: boolean, controlPanel?: boolean}} [options]
+   * @param {{allowDocumentStart?: boolean}} [options]
    */
   constructor(text, options = {}) {
     this.text = text;
-    this.controlPanel = options.controlPanel === true;
     this.allowDocumentStart = options.allowDocumentStart !== false;
     this.lines = [];
     this.index = 0;
@@ -337,10 +396,6 @@ export class StrictYamlParser {
    */
   parseDocument() {
     this.validateRawCharacters(this.text);
-    if (this.controlPanel && (!this.text.startsWith('---\n') || !this.text.endsWith('\n') ||
-        this.text.endsWith('\n\n') || / $/m.test(this.text))) {
-      throw new Error('Settings require a leading ---, no trailing spaces, and one final LF.');
-    }
     const normalized = this.text.endsWith('\n') ? this.text.slice(0, -1) : this.text;
     this.lines = normalized.length === 0 ? [] : normalized.split('\n');
     this.index = 0;
@@ -369,9 +424,6 @@ export class StrictYamlParser {
     this.rejectDisallowedTopMarker(rootLine, this.index + 1);
 
     const rootIndent = this.countIndent(rootLine);
-    if (this.controlPanel && rootIndent !== 0) {
-      throw new Error('Root settings must start in the first column.');
-    }
     const value = this.parseNode(rootIndent);
 
     this.skipIgnoredLines();
@@ -555,7 +607,6 @@ export class StrictYamlParser {
       }
 
       if (this.isBlockScalarHeader(trimmedAfter, lineNo)) {
-        if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
         this.index += 1;
         items.push(this.parseBlockScalar(trimmedAfter, seqIndent, lineNo));
         continue;
@@ -670,9 +721,6 @@ export class StrictYamlParser {
       }
       const nextIndent = this.countIndent(nextLine);
       const nextContent = nextLine.slice(nextIndent);
-      if (this.controlPanel && nextIndent !== parentIndent + 2) {
-        throw new Error(`Expected two spaces per settings level (line ${this.index + 1}).`);
-      }
       if (nextIndent === parentIndent && (nextContent === '-' || nextContent.startsWith('- '))) {
         return this.parseSequence(nextIndent);
       }
@@ -682,7 +730,6 @@ export class StrictYamlParser {
       return this.parseNode(nextIndent);
     }
     if (this.isBlockScalarHeader(trimmed, lineNo)) {
-      if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
       return this.parseBlockScalar(trimmed, parentIndent, lineNo);
     }
     return this.parseInlineValue(trimmed, lineNo);
@@ -747,9 +794,6 @@ export class StrictYamlParser {
    * @returns {{key: string, rest: string}}
    */
   splitMappingEntry(content, lineNo) {
-    if (this.controlPanel && !content.startsWith('"')) {
-      throw new Error(`Settings keys require double quotes (line ${lineNo}).`);
-    }
     if (content.startsWith('?')) {
       throw new Error(`Explicit complex YAML keys are not allowed (line ${lineNo}).`);
     }
@@ -987,9 +1031,6 @@ export class StrictYamlParser {
       return this.decodeDoubleQuoted(raw.slice(1, end), lineNo);
     }
 
-    if (this.controlPanel && raw.startsWith("'")) {
-      throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
-    }
     if (raw.startsWith("'")) {
       const end = this.findSingleQuotedEnd(raw);
       if (end < 0) {
@@ -1177,7 +1218,6 @@ export class StrictYamlParser {
       }
       return num;
     }
-    if (this.controlPanel) throw new Error(`Settings strings require double quotes (line ${lineNo}).`);
     return raw;
   }
 
@@ -1352,8 +1392,8 @@ export class StrictYamlParser {
 
 /**
  * Loads and validates the declarative Markdown settings file (`config/settings.md`),
- * optional workspace override, optional local license templates, and optional
- * `markdownlint.jsonc` policy without following symlinks or allowing world write.
+ * optional workspace override, tracked/local license templates, and tracked/override
+ * `markdownlint*.jsonc` policies without following symlinks or allowing world write.
  */
 export class ControlPanel {
   /**
@@ -1368,23 +1408,92 @@ export class ControlPanel {
   }
 
   /**
+   * Validates and resolves base `configDir`, `docCreatorRoot`, and optional
+   * `workspaceRoot` without requiring `config/settings.md` to exist.
+   * @param {{configDir?: string | null, workspaceDir?: string | null}} [options]
+   * @returns {{configDir: string, docCreatorRoot: string, workspaceRoot: string | null}}
+   */
+  static resolveBaseContext(options = {}) {
+    const rawConfigDir = path.resolve(options.configDir || DEFAULT_CONFIG_DIR);
+    const resolvedConfigDir = assertRealDirectory(rawConfigDir, 'Config directory');
+    assertNoSymlinkPath(resolvedConfigDir, 'Control Panel');
+    assertNoWorldWrite(resolvedConfigDir, 'Config directory');
+
+    let resolvedWorkspace = null;
+    if (options.workspaceDir !== undefined && options.workspaceDir !== null) {
+      resolvedWorkspace = assertRealDirectory(options.workspaceDir, 'Workspace directory');
+      assertNoSymlinkPath(resolvedWorkspace, 'Workspace');
+    }
+
+    return {
+      configDir: resolvedConfigDir,
+      docCreatorRoot: path.dirname(resolvedConfigDir),
+      workspaceRoot: resolvedWorkspace,
+    };
+  }
+
+  /**
+   * Resolves a `markdownlint*.jsonc` policy path without requiring `settings.md`,
+   * always validating `--config-dir` and `--workspace` when provided.
+   * @param {{
+   *   configDir?: string | null,
+   *   workspaceDir?: string | null,
+   *   explicitPolicy?: string | null,
+   *   profile?: 'default' | 'readme',
+   * }} [options]
+   * @returns {string | null}
+   */
+  static resolveMarkdownlintPolicy(options = {}) {
+    const profile = options.profile || 'default';
+    if (!Object.hasOwn(MARKDOWN_PROFILES, profile)) {
+      throw new CliError(
+        2,
+        `Unsupported markdown profile "${profile}". Expected one of: ${Object.keys(MARKDOWN_PROFILES).join(', ')}.`,
+      );
+    }
+    const base = ControlPanel.resolveBaseContext({
+      configDir: options.configDir,
+      workspaceDir: options.workspaceDir,
+    });
+    if (options.explicitPolicy !== undefined && options.explicitPolicy !== null) {
+      return path.resolve(options.explicitPolicy);
+    }
+    const panel = new ControlPanel({
+      configDir: base.configDir,
+      workspaceDir: base.workspaceRoot,
+    });
+    return panel.locateDefaultMarkdownlintPolicy(
+      base.configDir,
+      base.workspaceRoot,
+      MARKDOWN_PROFILES[profile],
+    );
+  }
+
+  /**
    * Loads and validates `config/settings.md` plus optional workspace override.
+   * Enforces the full 19-key schema on primary `settings.md`, rejects silent
+   * fallbacks, and locks `baseReviewCycleMonths` / `authorityRole` to base host settings.
    * @returns {{
    *   settingsPath: string,
    *   authorityRole: string,
    *   reviewCycleMonths: number,
+   *   baseReviewCycleMonths: number,
+   *   effectiveReviewCycleMonths: number,
+   *   settings: Map<string, string>,
    *   configDir: string,
    *   docCreatorRoot: string,
    *   workspaceRoot: string | null,
    *   overridePath: string | null,
-   *   overrideDocCreatorRoot: string | null,
    *   markdownlintPath: string | null,
    * }}
    */
   load() {
-    const resolvedConfigDir = assertRealDirectory(this.configDir, 'Config directory');
-    assertNoSymlinkFromCommonAncestor(path.parse(resolvedConfigDir).root, resolvedConfigDir, 'Control Panel');
-    assertNoWorldWrite(resolvedConfigDir, 'Config directory');
+    const base = ControlPanel.resolveBaseContext({
+      configDir: this.configDir,
+      workspaceDir: this.workspaceDir,
+    });
+    const resolvedConfigDir = base.configDir;
+    const resolvedWorkspace = base.workspaceRoot;
 
     const baseFile = assertContainedNoSymlink(
       resolvedConfigDir,
@@ -1393,29 +1502,20 @@ export class ControlPanel {
     );
     assertRealFile(baseFile, 'Declarative settings.md');
     const baseText = this.readAndValidateSettingsMarkdown(baseFile, 'Declarative settings.md');
-    const baseMeta = ControlPanel.extractMetadata(baseText);
+    const baseParsed = ControlPanel.parseSettingsMarkdown(baseText, baseFile, false);
 
     this.validateOptionalLicensesDir(resolvedConfigDir);
 
-    let resolvedWorkspace = null;
     let overridePath = null;
-    let overrideDocCreatorRoot = null;
-    let reviewCycleMonths = baseMeta.reviewCycleMonths ?? DEFAULT_REVIEW_CYCLE_MONTHS;
+    const mergedSettings = new Map(baseParsed.entries);
+    let effectiveReviewCycleMonths = baseParsed.reviewCycleMonths;
 
-    if (this.workspaceDir !== null) {
-      resolvedWorkspace = assertRealDirectory(this.workspaceDir, 'Workspace directory');
-      assertNoSymlinkFromCommonAncestor(path.parse(resolvedWorkspace).root, resolvedWorkspace, 'Workspace');
-      const wsDocCreatorDir = path.join(resolvedWorkspace, '.agents', 'doc-creator');
-      const wsDirSt = lstatOrNull(wsDocCreatorDir);
-      if (wsDirSt !== null) {
-        if (wsDirSt.isSymbolicLink()) {
-          throw new CliError(2, `Workspace doc-creator directory traverses a symlink at ${wsDocCreatorDir}`);
-        }
-        if (wsDirSt.isDirectory()) {
-          overrideDocCreatorRoot = wsDocCreatorDir;
-        }
-      }
-      overridePath = this.locateWorkspaceFile(resolvedWorkspace, ['.agents', 'doc-creator', 'config', 'settings.md'], 'Workspace override');
+    if (resolvedWorkspace !== null) {
+      overridePath = this.locateWorkspaceFile(
+        resolvedWorkspace,
+        ['.agents', 'doc-creator', 'config', 'settings.md'],
+        'Workspace override',
+      );
       if (overridePath !== null && fs.realpathSync(overridePath) === fs.realpathSync(baseFile)) {
         overridePath = null;
       }
@@ -1425,24 +1525,33 @@ export class ControlPanel {
           overridePath,
           'Workspace override settings.md',
         );
-        const overrideMeta = ControlPanel.extractMetadata(overrideText);
-        if (overrideMeta.reviewCycleMonths !== null) {
-          reviewCycleMonths = overrideMeta.reviewCycleMonths;
+        const overrideParsed = ControlPanel.parseSettingsMarkdown(overrideText, overridePath, true);
+        for (const [key, value] of overrideParsed.entries.entries()) {
+          mergedSettings.set(key, value);
+        }
+        if (overrideParsed.reviewCycleMonths !== null) {
+          effectiveReviewCycleMonths = overrideParsed.reviewCycleMonths;
         }
       }
     }
 
-    const markdownlintPath = this.locateDefaultMarkdownlintPolicy(resolvedConfigDir, resolvedWorkspace);
+    const markdownlintPath = this.locateDefaultMarkdownlintPolicy(
+      resolvedConfigDir,
+      resolvedWorkspace,
+      MARKDOWN_PROFILES.default,
+    );
 
     return {
       settingsPath: baseFile,
-      authorityRole: baseMeta.authorityRole ?? DEFAULT_AUTHORITY_ROLE,
-      reviewCycleMonths,
+      authorityRole: baseParsed.authorityRole,
+      reviewCycleMonths: baseParsed.reviewCycleMonths,
+      baseReviewCycleMonths: baseParsed.reviewCycleMonths,
+      effectiveReviewCycleMonths,
+      settings: mergedSettings,
       configDir: resolvedConfigDir,
-      docCreatorRoot: path.dirname(resolvedConfigDir),
+      docCreatorRoot: base.docCreatorRoot,
       workspaceRoot: resolvedWorkspace,
       overridePath,
-      overrideDocCreatorRoot,
       markdownlintPath,
     };
   }
@@ -1457,29 +1566,194 @@ export class ControlPanel {
   }
 
   /**
-   * Extracts `maintainer.role` and `document.review_cycle_months` from declarative
-   * Markdown table rows when present.
-   * @param {string} text
-   * @returns {{authorityRole: string | null, reviewCycleMonths: number | null}}
+   * Strips one surrounding backtick pair when present.
+   * @param {string} raw
+   * @returns {string}
    */
-  static extractMetadata(text) {
-    let authorityRole = null;
+  static unwrapBackticks(raw) {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  }
+
+  /**
+   * Parses and validates declarative settings declared in GFM tables, lists, and
+   * fenced `text`/`console` blocks (`brand.ascii`).
+   * @param {string} text
+   * @param {string} filePath
+   * @param {boolean} isOverride
+   * @returns {{entries: Map<string, string>, authorityRole: string | null, reviewCycleMonths: number | null}}
+   */
+  static parseSettingsMarkdown(text, filePath, isOverride) {
+    const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n');
+    /** @type {Map<string, string>} */
+    const entries = new Map();
+    const violations = [];
+
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let expectingBrandAscii = false;
+    let capturingBrandAscii = false;
+    let brandAsciiLines = [];
+
+    const recordKey = (key, value, lineNo) => {
+      if (!REQUIRED_SETTINGS_KEY_SET.has(key)) {
+        violations.push(`Line ${lineNo}: unknown settings key "${key}".`);
+        return;
+      }
+      if (value.length === 0) {
+        violations.push(`Line ${lineNo}: settings key "${key}" must have a non-empty value.`);
+        return;
+      }
+      if (entries.has(key)) {
+        violations.push(`Line ${lineNo}: duplicate settings key "${key}".`);
+        return;
+      }
+      entries.set(key, value);
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const lineNo = i + 1;
+
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (inFence) {
+        if (
+          fenceMatch &&
+          fenceMatch[1][0] === fenceChar &&
+          fenceMatch[1].length >= fenceLen &&
+          fenceMatch[2].trim() === ''
+        ) {
+          if (capturingBrandAscii) {
+            const joined = brandAsciiLines.join('\n');
+            if (joined.trim().length === 0) {
+              violations.push(`Line ${lineNo}: "brand.ascii" fenced block must not be empty.`);
+            } else {
+              recordKey('brand.ascii', joined, lineNo);
+            }
+            capturingBrandAscii = false;
+            brandAsciiLines = [];
+          }
+          inFence = false;
+          fenceChar = '';
+          fenceLen = 0;
+        } else if (capturingBrandAscii) {
+          brandAsciiLines.push(line);
+        }
+        continue;
+      }
+
+      if (fenceMatch) {
+        inFence = true;
+        fenceChar = fenceMatch[1][0];
+        fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2].trim().toLowerCase();
+        if (expectingBrandAscii) {
+          if (lang !== 'text' && lang !== 'console') {
+            violations.push(
+              `Line ${lineNo}: "brand.ascii" fenced block must use a "text" or "console" language tag.`,
+            );
+          } else {
+            capturingBrandAscii = true;
+            brandAsciiLines = [];
+          }
+          expectingBrandAscii = false;
+        }
+        continue;
+      }
+
+      if (/^#{2,6}\s+/.test(line)) {
+        expectingBrandAscii = /\bbrand\.ascii\b/i.test(line);
+        continue;
+      }
+
+      const trimmed = line.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (expectingBrandAscii) {
+        expectingBrandAscii = false;
+      }
+
+      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+        const inner = trimmed.slice(1, -1);
+        const rawCells = inner.split('|');
+        if (rawCells.length === 2) {
+          const rawKey = rawCells[0].trim();
+          const rawVal = rawCells[1].trim();
+          if (/^:?-{3,}:?$/.test(rawKey) && /^:?-{3,}:?$/.test(rawVal)) {
+            continue;
+          }
+          const key = ControlPanel.unwrapBackticks(rawKey);
+          const value = ControlPanel.unwrapBackticks(rawVal);
+          if (key.toLowerCase() === 'key' && value.toLowerCase() === 'value') {
+            continue;
+          }
+          recordKey(key, value, lineNo);
+          continue;
+        }
+      }
+
+      const listMatch =
+        /^\s*-\s+(?:\*\*`?([a-z][a-z0-9_.]*)`?:\*\*|`([a-z][a-z0-9_.]*)`:)\s*(.*)$/.exec(line);
+      if (listMatch) {
+        const key = (listMatch[1] || listMatch[2]).trim();
+        const value = ControlPanel.unwrapBackticks(listMatch[3]);
+        recordKey(key, value, lineNo);
+      }
+    }
+
+    if (inFence) {
+      violations.push('Settings file contains an unclosed fenced code block.');
+    }
+
     let reviewCycleMonths = null;
-    for (const line of text.split('\n')) {
-      const match = /^\|\s*`?([a-z][a-z0-9_.]*)`?\s*\|\s*`?([^`|]+?)`?\s*\|$/.exec(line.trim());
-      if (!match) continue;
-      const key = match[1].trim();
-      const value = match[2].trim();
-      if (key === 'maintainer.role' && value.length > 0) {
-        authorityRole = value;
-      } else if (key === 'document.review_cycle_months' && /^[1-9][0-9]*$/.test(value)) {
-        const parsed = Number.parseInt(value, 10);
-        if (Number.isSafeInteger(parsed) && parsed > 0) {
+    if (entries.has('document.review_cycle_months')) {
+      const rawCycle = entries.get('document.review_cycle_months');
+      if (!/^[1-9][0-9]*$/.test(rawCycle)) {
+        violations.push(
+          `"document.review_cycle_months" must be a positive integer (got "${rawCycle}").`,
+        );
+      } else {
+        const parsed = Number.parseInt(rawCycle, 10);
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          violations.push(
+            `"document.review_cycle_months" must be a positive safe integer (got "${rawCycle}").`,
+          );
+        } else {
           reviewCycleMonths = parsed;
         }
       }
     }
-    return {authorityRole, reviewCycleMonths};
+
+    if (!isOverride) {
+      for (const requiredKey of REQUIRED_SETTINGS_KEYS) {
+        if (!entries.has(requiredKey)) {
+          violations.push(`Missing required settings key "${requiredKey}".`);
+        }
+      }
+    } else if (entries.size === 0 && violations.length === 0) {
+      violations.push(
+        'Workspace override settings.md must declare at least one valid setting key from the closed 19-key schema.',
+      );
+    }
+
+    if (violations.length > 0) {
+      throw new CliError(
+        1,
+        `Declarative settings validation failed (${filePath}):`,
+        violations,
+      );
+    }
+
+    return {
+      entries,
+      authorityRole: entries.get('maintainer.role') ?? null,
+      reviewCycleMonths,
+    };
   }
 
   /**
@@ -1541,24 +1815,29 @@ export class ControlPanel {
   }
 
   /**
-   * Locates an optional `markdownlint.jsonc` policy by convention (workspace override first,
-   * then base `config/markdownlint.jsonc`), rejecting symlinks.
+   * Locates a `markdownlint*.jsonc` policy by convention (workspace override first,
+   * then base `config/<fileName>`), rejecting symlinks.
    * @param {string} resolvedConfigDir
    * @param {string | null} resolvedWorkspace
+   * @param {string} [fileName]
    * @returns {string | null}
    */
-  locateDefaultMarkdownlintPolicy(resolvedConfigDir, resolvedWorkspace) {
+  locateDefaultMarkdownlintPolicy(
+    resolvedConfigDir,
+    resolvedWorkspace,
+    fileName = MARKDOWN_PROFILES.default,
+  ) {
     if (resolvedWorkspace !== null) {
       const wsPolicy = this.locateWorkspaceFile(
         resolvedWorkspace,
-        ['.agents', 'doc-creator', 'config', 'markdownlint.jsonc'],
-        'Workspace markdownlint config',
+        ['.agents', 'doc-creator', 'config', fileName],
+        `Workspace ${fileName}`,
       );
       if (wsPolicy !== null) {
         return wsPolicy;
       }
     }
-    const basePolicy = path.join(resolvedConfigDir, 'markdownlint.jsonc');
+    const basePolicy = path.join(resolvedConfigDir, fileName);
     const st = lstatOrNull(basePolicy);
     if (st === null) {
       return null;
@@ -1574,7 +1853,7 @@ export class ControlPanel {
 
   /**
    * Reads and validates a declarative `settings.md` file enforcing permissions, size,
-   * UTF-8 LF hygiene, and absence of prohibited user-home literals.
+   * UTF-8 LF hygiene, zero tabs, and absence of prohibited user-home literals.
    * @param {string} filePath
    * @param {string} label
    * @returns {string}
@@ -1610,6 +1889,9 @@ export class ControlPanel {
     if (text.includes('\r')) {
       throw new CliError(1, `${label} must use LF line endings only: ${filePath}`);
     }
+    if (text.includes('\t')) {
+      throw new CliError(1, `${label} must not contain literal tab characters: ${filePath}`);
+    }
     if (HOME_PATH_RE.test(text) || /\/(?:home|root)\//.test(text)) {
       throw new CliError(1, `${label} contains prohibited home paths: ${filePath}`);
     }
@@ -1619,63 +1901,73 @@ export class ControlPanel {
 
 /**
  * Resolves specification `{root, adapter, catalog}` targets from sibling
- * conventions or explicit CLI flags with fail-closed containment and symlink rejection.
+ * conventions or explicit CLI flags with fail-closed containment, full-ancestor
+ * symlink rejection, and non-world-writable enforcement, and provides compact
+ * `--find-spec` lookup without loading `CATALOG.json`.
  */
 export class SpecResolver {
   /**
-   * Resolves and verifies `{root, adapter, catalog}` from a loaded ControlPanel
+   * Resolves and verifies `{root, adapter, catalog}` from a resolved base context
    * and optional CLI overrides.
-   * @param {ReturnType<ControlPanel['load']>} loadedConfig
+   * @param {{docCreatorRoot: string, workspaceRoot?: string | null}} baseContext
    * @param {{specsRoot?: string | null, specsAdapter?: string | null, specsCatalog?: string | null}} [overrides]
    * @returns {{root: string, adapter: string, catalog: string}}
    */
-  static resolve(loadedConfig, overrides = {}) {
-    const ownerBase =
-      loadedConfig.workspaceRoot !== null &&
-      (overrides.specsRoot || overrides.specsAdapter)
-        ? loadedConfig.workspaceRoot
-        : loadedConfig.docCreatorRoot;
-
+  static resolve(baseContext, overrides = {}) {
     const rootRaw = overrides.specsRoot || DEFAULT_SPECS_ROOT;
-    const rootOwner = overrides.specsRoot ? ownerBase : loadedConfig.docCreatorRoot;
-    let resolvedRoot;
-    if (path.isAbsolute(rootRaw)) {
-      resolvedRoot = path.resolve(rootRaw);
-      assertNoSymlinkFromCommonAncestor(path.parse(resolvedRoot).root, resolvedRoot, 'specifications.root');
-      assertRealDirectory(resolvedRoot, 'specifications.root');
-    } else {
-      resolvedRoot = path.resolve(rootOwner, rootRaw);
-      assertNoSymlinkFromCommonAncestor(rootOwner, resolvedRoot, 'specifications.root');
-      assertRealDirectory(resolvedRoot, 'specifications.root');
-    }
+    const rootOwner =
+      overrides.specsRoot && baseContext.workspaceRoot
+        ? baseContext.workspaceRoot
+        : baseContext.docCreatorRoot;
+    const resolvedRoot = path.isAbsolute(rootRaw)
+      ? path.resolve(rootRaw)
+      : path.resolve(rootOwner, rootRaw);
+    assertNoSymlinkPath(resolvedRoot, 'Specification root');
+    assertRealDirectory(resolvedRoot, 'Specification root');
+    assertNoWorldWrite(resolvedRoot, 'Specification root');
 
     const adapterRaw = overrides.specsAdapter || DEFAULT_SPECS_ADAPTER;
-    const adapterOwner = overrides.specsAdapter ? ownerBase : loadedConfig.docCreatorRoot;
     let resolvedAdapter;
     if (path.isAbsolute(adapterRaw)) {
       resolvedAdapter = path.resolve(adapterRaw);
-      assertNoSymlinkFromCommonAncestor(path.parse(resolvedAdapter).root, resolvedAdapter, 'specifications.adapter');
-      assertRealFile(resolvedAdapter, 'specifications.adapter');
+      assertNoSymlinkPath(resolvedAdapter, 'Specification adapter');
+      assertRealFile(resolvedAdapter, 'Specification adapter');
     } else {
-      resolvedAdapter = path.resolve(adapterOwner, adapterRaw);
+      resolvedAdapter = path.resolve(baseContext.docCreatorRoot, adapterRaw);
+      assertNoSymlinkPath(baseContext.docCreatorRoot, 'doc-creator root');
       assertContainedNoSymlink(
-        adapterOwner,
+        baseContext.docCreatorRoot,
         resolvedAdapter,
-        'specifications.adapter',
+        'Specification adapter',
       );
-      assertRealFile(resolvedAdapter, 'specifications.adapter');
+      assertRealFile(resolvedAdapter, 'Specification adapter');
     }
+    assertNoWorldWrite(path.dirname(resolvedAdapter), 'Specification adapter directory');
+    assertNoWorldWrite(resolvedAdapter, 'Specification adapter');
 
     const catalogRaw = overrides.specsCatalog || DEFAULT_SPECS_CATALOG;
     if (path.isAbsolute(catalogRaw)) {
       throw new CliError(
         2,
-        `specifications.catalog must be relative to specifications.root: ${catalogRaw}`,
+        `Specification catalog must be relative to specification root: ${catalogRaw}`,
       );
     }
     const resolvedCatalog = path.resolve(resolvedRoot, catalogRaw);
-    assertContainedNoSymlink(resolvedRoot, resolvedCatalog, 'specifications.catalog');
-    assertRealFile(resolvedCatalog, 'specifications.catalog');
+    assertContainedNoSymlink(resolvedRoot, resolvedCatalog, 'Specification catalog');
+    assertRealFile(resolvedCatalog, 'Specification catalog');
+    assertNoWorldWrite(resolvedCatalog, 'Specification catalog');
+
+    const catalogJsonPath = path.join(resolvedRoot, 'CATALOG.json');
+    const catalogJsonSt = lstatOrNull(catalogJsonPath);
+    if (catalogJsonSt !== null) {
+      if (catalogJsonSt.isSymbolicLink()) {
+        throw new CliError(2, `specifications CATALOG.json must not be a symlink: ${catalogJsonPath}`);
+      }
+      if (!catalogJsonSt.isFile()) {
+        throw new CliError(2, `specifications CATALOG.json must be a regular file: ${catalogJsonPath}`);
+      }
+      assertNoWorldWrite(catalogJsonPath, 'specifications CATALOG.json');
+    }
 
     return {
       root: resolvedRoot,
@@ -1683,11 +1975,226 @@ export class SpecResolver {
       catalog: resolvedCatalog,
     };
   }
+
+  /**
+   * Reads only the leading YAML frontmatter (`---` to `---`) of a specification
+   * file without loading the full specification body or `CATALOG.json`.
+   * @param {string} specFilePath
+   * @returns {{description: string | null, topics: string[], use_when: string[], not_for: string[]}}
+   */
+  static readSpecFrontmatter(specFilePath) {
+    let text;
+    try {
+      const buf = fs.readFileSync(specFilePath);
+      if (buf.length > MAX_FILE_BYTES) {
+        throw new CliError(2, `Specification file exceeds size limit: ${specFilePath}`);
+      }
+      text = UTF8_DECODER.decode(buf);
+    } catch (err) {
+      if (err instanceof CliError) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read specification file (${specFilePath}): ${reason}`);
+    }
+    const normalized = text.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    if (lines[0] !== '---') {
+      return {description: null, topics: [], use_when: [], not_for: []};
+    }
+    let endIdx = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (lines[i] === '---') {
+        endIdx = i;
+        break;
+      }
+    }
+    if (endIdx < 0) {
+      return {description: null, topics: [], use_when: [], not_for: []};
+    }
+    let parsed;
+    try {
+      parsed = StrictYamlParser.parse(`${lines.slice(1, endIdx).join('\n')}\n`, {
+        allowDocumentStart: false,
+      });
+    } catch {
+      return {description: null, topics: [], use_when: [], not_for: []};
+    }
+    if (!isPlainObject(parsed)) {
+      return {description: null, topics: [], use_when: [], not_for: []};
+    }
+    const toStrings = (val) =>
+      Array.isArray(val) ? val.filter((item) => typeof item === 'string') : [];
+    return {
+      description: typeof parsed.description === 'string' ? parsed.description.trim() : null,
+      topics: toStrings(parsed.topics),
+      use_when: toStrings(parsed.use_when),
+      not_for: toStrings(parsed.not_for),
+    };
+  }
+
+  /**
+   * Queries Tier-1 `INDEX.csv` and reads only shortlisted `.spec.md` frontmatter
+   * blocks so agents resolve specifications without loading ~240 KB `CATALOG.json`.
+   * @param {{root: string, adapter: string, catalog: string}} resolved
+   * @param {{id?: string | null, family?: string | null, query?: string | null, limit?: number}} [options]
+   * @returns {{
+   *   root: string,
+   *   catalog: string,
+   *   totalSpecs: number,
+   *   matched: number,
+   *   results: Array<{
+   *     family: string,
+   *     type: string,
+   *     title: string,
+   *     path: string,
+   *     summary: string,
+   *     topics: string[],
+   *     use_when: string[],
+   *     not_for: string[],
+   *   }>,
+   * }}
+   */
+  static findSpecs(resolved, options = {}) {
+    const limit = options.limit ?? DEFAULT_FIND_SPEC_LIMIT;
+    let buf;
+    try {
+      buf = fs.readFileSync(resolved.catalog);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CliError(2, `Unable to read specification catalog (${resolved.catalog}): ${reason}`);
+    }
+    if (buf.length === 0 || buf.length > MAX_FILE_BYTES) {
+      throw new CliError(2, `Specification catalog size out of bounds: ${resolved.catalog}`);
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      throw new CliError(2, `Specification catalog must not contain a UTF-8 BOM: ${resolved.catalog}`);
+    }
+    if (buf.includes(0x00)) {
+      throw new CliError(2, `Specification catalog must not contain NUL bytes: ${resolved.catalog}`);
+    }
+    let text;
+    try {
+      text = UTF8_DECODER.decode(buf);
+    } catch {
+      throw new CliError(2, `Specification catalog is not valid UTF-8: ${resolved.catalog}`);
+    }
+
+    const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+    while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+      rawLines.pop();
+    }
+    if (rawLines.length === 0 || rawLines[0] !== SPECS_CATALOG_HEADER_LINE) {
+      throw new CliError(
+        2,
+        `Specification catalog header must equal "${SPECS_CATALOG_HEADER_LINE}": ${resolved.catalog}`,
+      );
+    }
+
+    /** @type {Array<{family: string, type: string, title: string, path: string, summary: string}>} */
+    const rows = [];
+    for (let i = 1; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      if (line.length === 0) continue;
+      const fields = CatalogManager.parseCsvRecord(line);
+      if (fields === null || fields.length !== SPECS_CATALOG_HEADER.length) {
+        throw new CliError(
+          2,
+          `Malformed specification catalog row ${i + 1} in ${resolved.catalog}.`,
+        );
+      }
+      rows.push({
+        family: fields[0],
+        type: fields[1],
+        title: fields[2],
+        path: fields[3],
+        summary: fields[4],
+      });
+    }
+
+    const idFilter = options.id ? options.id.trim().toLowerCase() : null;
+    const familyFilter = options.family ? options.family.trim().toLowerCase() : null;
+    const queryTokens = options.query
+      ? options.query
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((tok) => tok.length > 0)
+      : [];
+
+    /** @type {Array<{row: typeof rows[number], score: number}>} */
+    const scored = [];
+    for (const row of rows) {
+      const typeLower = row.type.toLowerCase();
+      const familyLower = row.family.toLowerCase();
+      if (idFilter !== null && typeLower !== idFilter) {
+        continue;
+      }
+      if (familyFilter !== null && familyLower !== familyFilter) {
+        continue;
+      }
+      let score = 0;
+      if (idFilter !== null) {
+        score += 100;
+      }
+      if (queryTokens.length > 0) {
+        const titleLower = row.title.toLowerCase();
+        const summaryLower = row.summary.toLowerCase();
+        const pathLower = row.path.toLowerCase();
+        const haystack = `${typeLower} ${titleLower} ${summaryLower} ${familyLower} ${pathLower}`;
+        let allMatched = true;
+        for (const tok of queryTokens) {
+          if (!haystack.includes(tok)) {
+            allMatched = false;
+            break;
+          }
+          if (typeLower === tok) score += 40;
+          else if (typeLower.includes(tok)) score += 20;
+          if (titleLower.includes(tok)) score += 10;
+          if (summaryLower.includes(tok)) score += 5;
+          if (pathLower.includes(tok)) score += 3;
+        }
+        if (!allMatched) continue;
+      }
+      scored.push({row, score});
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.row.type < b.row.type ? -1 : a.row.type > b.row.type ? 1 : 0;
+    });
+
+    const selected = scored.slice(0, limit);
+    const results = selected.map(({row}) => {
+      const specPath = path.resolve(resolved.root, row.path);
+      assertContainedNoSymlink(resolved.root, specPath, `Specification ${row.type}`);
+      assertRealFile(specPath, `Specification ${row.type}`);
+      assertNoWorldWrite(specPath, `Specification ${row.type}`);
+      const fm = SpecResolver.readSpecFrontmatter(specPath);
+      return {
+        family: row.family,
+        type: row.type,
+        title: row.title,
+        path: row.path,
+        summary: row.summary,
+        topics: fm.topics,
+        use_when: fm.use_when,
+        not_for: fm.not_for,
+      };
+    });
+
+    return {
+      root: resolved.root,
+      catalog: resolved.catalog,
+      totalSpecs: rows.length,
+      matched: scored.length,
+      results,
+    };
+  }
 }
 
 /**
- * Determines whether `rootDir` is an operational dataset root (directory named
- * `doc-operations` or `doc-requests`, or containing a regular `INDEX.csv`).
+ * Determines whether `rootDir` is an operational dataset root by checking for a
+ * regular non-symlink `INDEX.csv` whose header equals `domain,title,path,summary`
+ * (avoiding hardcoded repo names and never misclassifying specification catalogs).
  * @param {string | null} rootDir
  * @returns {boolean}
  */
@@ -1695,12 +2202,30 @@ export function isOperationalDatasetRoot(rootDir) {
   if (rootDir === null) {
     return false;
   }
-  const base = path.basename(rootDir);
-  if (base === 'doc-operations' || base === 'doc-requests') {
-    return true;
+  const indexPath = path.join(rootDir, 'INDEX.csv');
+  const indexSt = lstatOrNull(indexPath);
+  if (indexSt === null || indexSt.isSymbolicLink() || !indexSt.isFile()) {
+    return false;
   }
-  const indexSt = lstatOrNull(path.join(rootDir, 'INDEX.csv'));
-  return indexSt !== null && !indexSt.isSymbolicLink() && indexSt.isFile();
+  let fd = null;
+  try {
+    fd = fs.openSync(indexPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const probe = Buffer.alloc(64);
+    const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
+    const head = probe.subarray(0, bytesRead).toString('utf8');
+    const firstLine = head.split(/\r?\n/, 1)[0];
+    return firstLine === CATALOG_HEADER_LINE;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 /**
@@ -1736,15 +2261,79 @@ export class DocumentValidator {
     this.envPath =
       options.envPath !== undefined ? options.envPath : process.env.PATH || '';
     this.timeoutMs = options.timeoutMs || DEFAULT_MARKDOWNLINT_TIMEOUT_MS;
-    /** @type {Map<string, {relPaths: Set<string>, basenames: Map<string, Set<string>>}>} */
+    /** @type {Map<string, {relPaths: Set<string>, basenames: Map<string, Set<string>>, prefixOwners: Map<string, Set<string>>}>} */
     this.operationalInventoryCache = new Map();
   }
 
   /**
-   * Collects operational `.md` paths at depth >= 1 under `rootDir` for sibling
-   * cross-reference detection. Results are cached per validator instance.
+   * Walks up parent directories from `filePath` to find an operational dataset
+   * root when `--dataset-mode` is passed without `--root`.
+   * @param {string} filePath
+   * @returns {string | null}
+   */
+  static inferOperationalRoot(filePath) {
+    let cur = path.dirname(path.resolve(filePath));
+    const fsRoot = path.parse(cur).root;
+    while (true) {
+      const st = lstatOrNull(cur);
+      if (st === null || st.isSymbolicLink() || !st.isDirectory()) {
+        return null;
+      }
+      if (isOperationalDatasetRoot(cur)) {
+        return cur;
+      }
+      if (cur === fsRoot) {
+        return null;
+      }
+      const next = path.dirname(cur);
+      if (next === cur) {
+        return null;
+      }
+      cur = next;
+    }
+  }
+
+  /**
+   * Collects rule-ID prefixes locally defined inside a Markdown document body
+   * (table column 1, bold list items, or headings outside fenced code blocks).
+   * @param {string[]} lines
+   * @param {number} startIndex
+   * @returns {Set<string>}
+   */
+  static extractLocalDefinedPrefixes(lines, startIndex) {
+    const prefixes = new Set();
+    let fenceChar = '';
+    let fenceLen = 0;
+    for (let i = startIndex; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (fenceChar !== '') {
+        const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ ]*$/);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          fenceChar = '';
+          fenceLen = 0;
+        }
+        continue;
+      }
+      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        continue;
+      }
+      const dm = BODY_RULE_DEF_RE.exec(line);
+      const prefix = dm ? (dm[1] || dm[2] || dm[3]) : null;
+      if (prefix && !EXTERNAL_STANDARD_PREFIXES.has(prefix)) {
+        prefixes.add(prefix);
+      }
+    }
+    return prefixes;
+  }
+
+  /**
+   * Collects operational `.md` paths and defined rule-ID prefixes at depth >= 1
+   * under `rootDir` for sibling cross-reference and foreign rule-ID detection.
    * @param {string} rootDir
-   * @returns {{relPaths: Set<string>, basenames: Map<string, Set<string>>}}
+   * @returns {{relPaths: Set<string>, basenames: Map<string, Set<string>>, prefixOwners: Map<string, Set<string>>}}
    */
   getOperationalInventory(rootDir) {
     const cached = this.operationalInventoryCache.get(rootDir);
@@ -1753,6 +2342,7 @@ export class DocumentValidator {
     }
     const relPaths = new Set();
     const basenames = new Map();
+    const prefixOwners = new Map();
     const walk = (currentDir, depth) => {
       let entries;
       try {
@@ -1783,20 +2373,82 @@ export class DocumentValidator {
             basenames.set(baseLower, set);
           }
           set.add(relLower);
+          try {
+            const rawText = fs.readFileSync(fullPath, 'utf8');
+            const docLines = rawText.replace(/\r/g, '').split('\n');
+            let bodyStart = 0;
+            if (docLines[0] === '---') {
+              for (let idx = 1; idx < docLines.length; idx += 1) {
+                if (docLines[idx] === '---') {
+                  bodyStart = idx + 1;
+                  break;
+                }
+              }
+            }
+            for (const prefix of DocumentValidator.extractLocalDefinedPrefixes(docLines, bodyStart)) {
+              let owners = prefixOwners.get(prefix);
+              if (!owners) {
+                owners = new Set();
+                prefixOwners.set(prefix, owners);
+              }
+              owners.add(relLower);
+            }
+          } catch {
+            // Skip unreadable sibling files during inventory build.
+          }
         }
       }
     };
     walk(rootDir, 0);
-    const inventory = {relPaths, basenames};
+    const inventory = {relPaths, basenames, prefixOwners};
     this.operationalInventoryCache.set(rootDir, inventory);
     return inventory;
+  }
+
+  /**
+   * Builds a combined operational inventory across one or more dataset roots.
+   * @param {string[]} rootDirs
+   * @returns {{relPaths: Set<string>, basenames: Map<string, Set<string>>, prefixOwners: Map<string, Set<string>>} | null}
+   */
+  getCombinedOperationalInventory(rootDirs) {
+    const unique = [...new Set(rootDirs.filter(Boolean))];
+    if (unique.length === 0) {
+      return null;
+    }
+    if (unique.length === 1) {
+      return this.getOperationalInventory(unique[0]);
+    }
+    const relPaths = new Set();
+    const basenames = new Map();
+    const prefixOwners = new Map();
+    for (const dir of unique) {
+      const inv = this.getOperationalInventory(dir);
+      for (const rel of inv.relPaths) relPaths.add(rel);
+      for (const [base, set] of inv.basenames.entries()) {
+        let merged = basenames.get(base);
+        if (!merged) {
+          merged = new Set();
+          basenames.set(base, merged);
+        }
+        for (const rel of set) merged.add(rel);
+      }
+      for (const [prefix, owners] of inv.prefixOwners.entries()) {
+        let merged = prefixOwners.get(prefix);
+        if (!merged) {
+          merged = new Set();
+          prefixOwners.set(prefix, merged);
+        }
+        for (const owner of owners) merged.add(owner);
+      }
+    }
+    return {relPaths, basenames, prefixOwners};
   }
 
   /**
    * Validates one Markdown document natively and returns extracted metadata
    * plus any collected validation violations.
    * @param {string} filePath
-   * @param {{rootDir?: string | null, catalogMode?: boolean, datasetMode?: boolean}} [options]
+   * @param {{rootDir?: string | null, operationalRootDir?: string | null, catalogMode?: boolean, datasetMode?: boolean}} [options]
    * @returns {{
    *   filePath: string,
    *   text: string | null,
@@ -1812,11 +2464,24 @@ export class DocumentValidator {
       resolvedRoot = assertRealDirectory(options.rootDir, 'Root directory');
       assertContainedNoSymlink(resolvedRoot, resolvedFile, 'Document file');
     }
+    let resolvedOperationalRoot = null;
+    if (options.operationalRootDir !== undefined && options.operationalRootDir !== null) {
+      resolvedOperationalRoot = assertRealDirectory(
+        options.operationalRootDir,
+        'Operational root directory',
+      );
+      assertNoSymlinkPath(resolvedOperationalRoot, 'Operational root directory');
+    }
 
     const datasetMode =
       options.datasetMode === true ||
       options.catalogMode === true ||
       isOperationalDatasetRoot(resolvedRoot);
+
+    const inventoryRoot =
+      datasetMode && resolvedRoot === null
+        ? DocumentValidator.inferOperationalRoot(resolvedFile)
+        : resolvedRoot;
 
     const violations = [];
     const baseName = path.basename(resolvedFile);
@@ -1916,7 +2581,12 @@ export class DocumentValidator {
       resolvedFile,
       resolvedRoot,
       violations,
-      {datasetMode, byteLength: buf.length},
+      {
+        datasetMode,
+        catalogMode: options.catalogMode === true,
+        byteLength: buf.length,
+        inventoryRoots: [inventoryRoot, resolvedOperationalRoot].filter(Boolean),
+      },
     );
 
     return {
@@ -1931,7 +2601,7 @@ export class DocumentValidator {
   /**
    * Validates a list of files using native checks and optional `markdownlint-cli2`.
    * @param {string[]} filePaths
-   * @param {{rootDir?: string | null, markdownlintConfigPath?: string | null, datasetMode?: boolean}} [options]
+   * @param {{rootDir?: string | null, operationalRootDir?: string | null, markdownlintConfigPath?: string | null, datasetMode?: boolean}} [options]
    * @returns {{
    *   results: Array<{filePath: string, violations: string[]}>,
    *   markdownlintStatus: string,
@@ -1956,6 +2626,7 @@ export class DocumentValidator {
     for (const filePath of filePaths) {
       const native = this.validateNativeFile(filePath, {
         rootDir: options.rootDir ?? null,
+        operationalRootDir: options.operationalRootDir ?? null,
         datasetMode: options.datasetMode === true,
       });
       const violations = [...native.violations];
@@ -1988,21 +2659,166 @@ export class DocumentValidator {
   }
 
   /**
-   * Verifies the optional markdownlint policy file exists, is non-symlink,
-   * regular, and readable.
+   * Validates general workspace or native Markdown files (byte hygiene, zero tabs,
+   * single trailing LF, frontmatter trailing whitespace, inline markdownlint
+   * directives outside code blocks, unclosed fences, and mandatory fail-closed
+   * `markdownlint-cli2` verification).
+   * @param {string[]} filePaths
+   * @param {{markdownlintConfigPath: string | null}} options
+   * @returns {{
+   *   results: Array<{filePath: string, violations: string[]}>,
+   *   markdownlintStatus: string,
+   *   hasViolations: boolean,
+   * }}
+   */
+  validateMarkdownBatch(filePaths, options) {
+    if (!options || !options.markdownlintConfigPath) {
+      throw new CliError(
+        2,
+        'No active markdownlint policy resolved for --check-markdown.',
+      );
+    }
+    const resolvedPolicy = this.verifyMarkdownlintPolicy(options.markdownlintConfigPath);
+    const linterBin = this.locateMarkdownlintBinary();
+
+    const results = [];
+    let hasViolations = false;
+    let lintFailed = false;
+
+    for (const filePath of filePaths) {
+      const resolvedFile = assertNoSymlinkPath(filePath, 'Markdown file');
+      assertRealFile(resolvedFile, 'Markdown file');
+
+      let buf;
+      try {
+        buf = fs.readFileSync(resolvedFile);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new CliError(2, `Unable to read Markdown file (${resolvedFile}): ${reason}`);
+      }
+
+      const violations = [];
+      let text = null;
+      if (buf.length === 0) {
+        violations.push('Markdown file is empty.');
+      } else if (buf.length > MAX_FILE_BYTES) {
+        violations.push(
+          `Markdown file exceeds maximum size of ${MAX_FILE_BYTES} bytes (${buf.length} bytes).`,
+        );
+      } else {
+        if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+          violations.push('UTF-8 BOM is prohibited.');
+        }
+        if (buf.includes(0x00)) {
+          violations.push('NUL bytes are prohibited.');
+        }
+        try {
+          text = UTF8_DECODER.decode(buf);
+        } catch {
+          violations.push('File is not valid UTF-8.');
+        }
+      }
+
+      if (text !== null) {
+        if (text.includes('\r')) {
+          violations.push('CR line endings are prohibited; use LF only.');
+        }
+        if (text.includes('\t')) {
+          violations.push('Literal tabs are prohibited.');
+        }
+        if (!text.endsWith('\n')) {
+          violations.push('Markdown file must end with a single trailing LF.');
+        } else if (text.endsWith('\n\n')) {
+          violations.push('Markdown file must end with exactly one trailing LF (no trailing blank lines).');
+        }
+
+        const lines = text.replace(/\r/g, '').split('\n');
+        if (text.endsWith('\n')) {
+          lines.pop();
+        }
+
+        let scanStart = 0;
+        if (lines.length > 0 && /^--- *$/.test(lines[0])) {
+          for (let i = 1; i < lines.length; i += 1) {
+            if (/^(?:---|\.\.\.) *$/.test(lines[i])) {
+              for (let j = 0; j <= i; j += 1) {
+                if (/[ \t]+$/.test(lines[j])) {
+                  violations.push(`Trailing whitespace in YAML frontmatter (line ${j + 1}).`);
+                }
+              }
+              scanStart = i + 1;
+              break;
+            }
+          }
+        }
+
+        let fenceChar = '';
+        let fenceLen = 0;
+        let fenceOpenLine = -1;
+        for (let i = scanStart; i < lines.length; i += 1) {
+          const line = lines[i];
+          const lineNo = i + 1;
+          if (fenceChar !== '') {
+            const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ ]*$/);
+            if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+              fenceChar = '';
+              fenceLen = 0;
+              fenceOpenLine = -1;
+            }
+            continue;
+          }
+          const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+          if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+            fenceChar = openMatch[1][0];
+            fenceLen = openMatch[1].length;
+            fenceOpenLine = lineNo;
+            continue;
+          }
+          const stripped = this.stripInlineCodeSpans(line);
+          if (MARKDOWNLINT_DIRECTIVE_RE.test(stripped)) {
+            violations.push(`Inline markdownlint directive is prohibited (line ${lineNo}).`);
+          }
+        }
+        if (fenceChar !== '') {
+          violations.push(`Unclosed fenced code block opened at line ${fenceOpenLine}.`);
+        }
+
+        const lintViolations = this.runMarkdownlint(
+          linterBin,
+          resolvedPolicy,
+          text,
+          resolvedFile,
+        );
+        if (lintViolations.length > 0) {
+          lintFailed = true;
+          violations.push(...lintViolations);
+        }
+      }
+
+      if (violations.length > 0) {
+        hasViolations = true;
+      }
+      results.push({filePath: resolvedFile, violations});
+    }
+
+    return {
+      results,
+      markdownlintStatus: lintFailed ? 'fail' : 'pass',
+      hasViolations,
+    };
+  }
+
+  /**
+   * Verifies the markdownlint policy file and all its ancestors contain zero
+   * symlinks, are non-world-writable, regular, and readable.
    * @param {string} policyPath
    * @returns {string}
    */
   verifyMarkdownlintPolicy(policyPath) {
-    const resolved = path.resolve(policyPath);
-    const parentSt = lstatOrNull(path.dirname(resolved));
-    if (parentSt !== null && parentSt.isSymbolicLink()) {
-      throw new CliError(
-        2,
-        `Markdownlint config parent must not be a symlink: ${path.dirname(resolved)}`,
-      );
-    }
+    const resolved = assertNoSymlinkPath(policyPath, 'Markdownlint config');
     assertRealFile(resolved, 'Markdownlint config');
+    assertNoWorldWrite(path.dirname(resolved), 'Markdownlint config directory');
+    assertNoWorldWrite(resolved, 'Markdownlint config');
     try {
       fs.accessSync(resolved, fs.constants.R_OK);
     } catch {
@@ -2376,8 +3192,9 @@ export class DocumentValidator {
 
   /**
    * Validates Markdown body rules: closed code fences, trailing spaces outside
-   * code fences, single H1 matching frontmatter title, no unresolved template
-   * delimiters outside code, dataset zero-cross-reference and `## Contents` TOC
+   * code fences, single H1 matching frontmatter title, sibling duplicate heading
+   * check (MD024 siblings_only), no unresolved template delimiters outside code,
+   * dataset zero-cross-reference / foreign rule-ID prefix / `## Contents` TOC
    * rules (in operational dataset mode), or contained relative links (in Layer 1).
    * @param {string[]} lines
    * @param {number} startIndex
@@ -2385,18 +3202,27 @@ export class DocumentValidator {
    * @param {string} docPath
    * @param {string | null} rootDir
    * @param {string[]} violations
-   * @param {{datasetMode?: boolean, byteLength?: number}} [options]
+   * @param {{datasetMode?: boolean, catalogMode?: boolean, byteLength?: number, inventoryRoots?: string[]}} [options]
    */
   validateBody(lines, startIndex, frontmatter, docPath, rootDir, violations, options = {}) {
     const datasetMode = options.datasetMode === true;
+    const catalogMode = options.catalogMode === true;
     const byteLength = options.byteLength ?? 0;
+    const inventoryRoots = options.inventoryRoots ?? (rootDir !== null ? [rootDir] : []);
     const inventory =
-      datasetMode && rootDir !== null ? this.getOperationalInventory(rootDir) : null;
+      datasetMode && inventoryRoots.length > 0
+        ? this.getCombinedOperationalInventory(inventoryRoots)
+        : null;
+    const effectiveRoot = rootDir ?? (inventoryRoots[0] || null);
     const selfRelLower =
-      rootDir !== null
-        ? path.relative(rootDir, docPath).split(path.sep).join('/').toLowerCase()
+      effectiveRoot !== null
+        ? path.relative(effectiveRoot, docPath).split(path.sep).join('/').toLowerCase()
         : '';
     const selfBaseLower = path.basename(docPath).toLowerCase();
+    const localDefPrefixes =
+      datasetMode && !catalogMode
+        ? DocumentValidator.extractLocalDefinedPrefixes(lines, startIndex)
+        : new Set();
 
     let fenceChar = '';
     let fenceLen = 0;
@@ -2404,7 +3230,8 @@ export class DocumentValidator {
     let h1Count = 0;
     let firstH1Text = null;
     let specIdLineIndex = -1;
-    const headings = new Set();
+    /** @type {Map<number, Set<string>>} */
+    const siblingHeadings = new Map();
     const slugCounts = new Map();
     /** @type {Array<{level: number, title: string, slug: string, lineNo: number, lineIndex: number}>} */
     const headingEntries = [];
@@ -2429,9 +3256,18 @@ export class DocumentValidator {
           closeMatch[1].length >= fenceLen
         ) {
           if (closeMatch[1] !== '```') violations.push(`Use a triple-backtick closing fence (line ${lineNo}).`);
+          if (/[ \t]+$/.test(line)) {
+            violations.push(`Trailing whitespace on closing fence line (line ${lineNo}).`);
+          }
           fenceChar = '';
           fenceLen = 0;
           fenceOpenLine = -1;
+          continue;
+        }
+        if (datasetMode && line.includes('../')) {
+          violations.push(
+            `Path traversal "../" is prohibited inside fenced code blocks in operational dataset mode (line ${lineNo}).`,
+          );
         }
         continue;
       }
@@ -2465,9 +3301,19 @@ export class DocumentValidator {
         const title = heading[2].replace(/(?:^| +)#+ *$/, '').trim();
         const key = title.toLowerCase();
         if (level > previousLevel + 1) violations.push(`Skipped heading level (line ${lineNo}).`);
-        if (headings.has(key)) violations.push(`Duplicate heading (line ${lineNo}).`);
+        for (let deeper = level + 1; deeper <= 6; deeper += 1) {
+          siblingHeadings.delete(deeper);
+        }
+        let siblings = siblingHeadings.get(level);
+        if (!siblings) {
+          siblings = new Set();
+          siblingHeadings.set(level, siblings);
+        }
+        if (siblings.has(key)) {
+          violations.push(`Duplicate sibling heading "${title}" (line ${lineNo}).`);
+        }
         if (/[.,;:!?]$/.test(title)) violations.push(`Heading ends in punctuation (line ${lineNo}).`);
-        headings.add(key);
+        siblings.add(key);
 
         const baseSlug = slugifyHeading(title);
         const seenCount = slugCounts.get(baseSlug) || 0;
@@ -2587,6 +3433,36 @@ export class DocumentValidator {
               seenTokens.add(fullLower);
               violations.push(
                 `Reference to sibling operational document "${fullToken}" is prohibited in operational dataset mode (line ${lineNo}).`,
+              );
+            }
+          }
+        }
+        if (!catalogMode) {
+          const seenForeignIds = new Set();
+          BODY_RULE_ID_RE.lastIndex = 0;
+          let idMatch;
+          while ((idMatch = BODY_RULE_ID_RE.exec(line)) !== null) {
+            const prefix = idMatch[1];
+            const fullId = `${prefix}-${idMatch[2]}`;
+            if (
+              EXTERNAL_STANDARD_PREFIXES.has(prefix) ||
+              localDefPrefixes.has(prefix) ||
+              seenForeignIds.has(fullId)
+            ) {
+              continue;
+            }
+            const before = line.slice(0, idMatch.index);
+            if (/https?:\/\/[^\s)"'`<>]*$/i.test(before)) {
+              continue;
+            }
+            const ownedBySibling =
+              inventory !== null &&
+              inventory.prefixOwners.has(prefix) &&
+              [...inventory.prefixOwners.get(prefix)].some((owner) => owner !== selfRelLower);
+            if (ownedBySibling || localDefPrefixes.size > 0) {
+              seenForeignIds.add(fullId);
+              violations.push(
+                `Foreign rule-ID prefix "${fullId}" is prohibited in operational dataset mode (line ${lineNo}).`,
               );
             }
           }
@@ -2912,6 +3788,7 @@ export class CatalogManager {
     } else if (!st.isFile()) {
       throw new CliError(2, `INDEX.csv must be a regular file: ${indexPath}`);
     } else {
+      assertNoWorldWrite(indexPath, 'INDEX.csv');
       let actualBuf;
       try {
         actualBuf = fs.readFileSync(indexPath);
@@ -3027,15 +3904,12 @@ export class CatalogManager {
         continue;
       }
 
-      if (depth === 0 && entry.name === '.git' && st.isDirectory()) {
+      if (depth === 0 && entry.name === '.git' && (st.isDirectory() || st.isFile())) {
         continue;
       }
 
       if (depth === 0 && REPO_ROOT_META_FILES.has(entry.name) && st.isFile()) {
-        const gitSt = lstatOrNull(path.join(rootDir, '.git'));
-        if (gitSt !== null && !gitSt.isSymbolicLink() && gitSt.isDirectory()) {
-          continue;
-        }
+        continue;
       }
 
       if (st.isDirectory()) {
@@ -3059,8 +3933,8 @@ export class CatalogManager {
         throw new CliError(2, `Non-regular file prohibited inside catalog tree: ${fullPath}`);
       }
 
-      if (entry.name.endsWith('.md')) {
-        const relPosix = path.relative(rootDir, fullPath).split(path.sep).join('/');
+      const relPosix = path.relative(rootDir, fullPath).split(path.sep).join('/');
+      if (entry.name.toLowerCase().endsWith('.md')) {
         if (depth === 0) {
           violations.push(
             `Root-level Markdown file is prohibited in catalog root: ${relPosix}`,
@@ -3084,6 +3958,10 @@ export class CatalogManager {
           path: relPosix,
           summary: String(doc.summary),
         });
+      } else if (depth >= 1) {
+        violations.push(
+          `Unexpected non-Markdown file inside catalog tree: ${relPosix}`,
+        );
       }
     }
   }
@@ -3356,6 +4234,7 @@ export class DatasetMapManager {
       'Dataset INDEX.csv',
     );
     assertRealFile(indexPath, 'Dataset INDEX.csv');
+    assertNoWorldWrite(indexPath, 'Dataset INDEX.csv');
 
     let buf;
     try {
@@ -3593,8 +4472,221 @@ export class DatasetMapManager {
   }
 
   /**
-   * Verifies that `agentsFile` is within the 24,000-byte ceiling and that its
-   * Passive Compressed Dataset Map matches `<rootDir>/INDEX.csv` 1:1.
+   * Expands single-level brace expressions such as `dir/{a,b}.md` or `{a,b}.md`.
+   * @param {string} expr
+   * @returns {string[] | null}
+   */
+  static expandBracePath(expr) {
+    const match = /^([^{}]*)\{([^{}]+)\}([^{}]*)$/.exec(expr);
+    if (!match) return null;
+    const prefix = match[1];
+    const items = match[2].split(',').map((s) => s.trim()).filter(Boolean);
+    const suffix = match[3];
+    if (items.length === 0) return [];
+    return items.map((item) => `${prefix}${item}${suffix}`);
+  }
+
+  /**
+   * Validates every dataset path cited inside `## ... Dispatch` GFM tables
+   * against `<dataset-root>/INDEX.csv` fail-closed.
+   * @param {string[]} lines
+   * @param {string[]} indexPaths
+   * @param {string[]} violations
+   */
+  static validateDispatchPaths(lines, indexPaths, violations) {
+    const expectedSet = new Set(indexPaths);
+    const nativeMeta = new Set([
+      'AGENTS.md', 'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md',
+      'SECURITY.md', 'SKILL.md', 'LICENSE.md', 'PLAN.md', 'INDEX.csv',
+    ]);
+    const externalPrefixes = [
+      '<agents-root>/', '$HOME/', '$AGENTS_ROOT/', 'doc-creator/',
+      'doc-specs/', 'doc-host-local/',
+    ];
+
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let inDispatch = false;
+    let dispatchLevel = 0;
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const lineNo = i + 1;
+
+      const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (inFence) {
+        if (
+          fenceMatch &&
+          fenceMatch[1][0] === fenceChar &&
+          fenceMatch[1].length >= fenceLen &&
+          !fenceMatch[2].trim()
+        ) {
+          inFence = false;
+          fenceChar = '';
+          fenceLen = 0;
+        }
+        continue;
+      }
+      if (fenceMatch && (fenceMatch[1][0] === '~' || !fenceMatch[2].includes('`'))) {
+        inFence = true;
+        fenceChar = fenceMatch[1][0];
+        fenceLen = fenceMatch[1].length;
+        continue;
+      }
+
+      const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (heading) {
+        const level = heading[1].length;
+        const title = heading[2].trim();
+        if ((level === 2 || level === 3) && /\bdispatch\b/i.test(title)) {
+          inDispatch = true;
+          dispatchLevel = level;
+        } else if (inDispatch && level <= dispatchLevel) {
+          inDispatch = false;
+        }
+        continue;
+      }
+
+      if (!inDispatch) continue;
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
+
+      const cells = trimmed.slice(1, -1).split('|').map((c) => c.trim());
+      if (cells.length < 2) continue;
+      if (cells.every((c) => /^:?-{3,}:?$/.test(c))) continue;
+      if (/^task$/i.test(cells[0])) continue;
+
+      let lastDir = '';
+      let lastTemplatePrefix = '';
+      /** @type {string[]} */
+      const rowConcreteDirs = [];
+
+      for (const cell of cells.slice(1)) {
+        const codeRe = /`([^`]+)`/g;
+        let m;
+        while ((m = codeRe.exec(cell)) !== null) {
+          let token = m[1].trim();
+          if (!token || /\s/.test(token) || token.startsWith('--') || token.includes('@')) {
+            continue;
+          }
+          if (externalPrefixes.some((p) => token.startsWith(p))) {
+            continue;
+          }
+          if (token.startsWith('doc-operations/')) {
+            token = token.slice('doc-operations/'.length);
+          }
+          if (token.includes('../')) {
+            violations.push(`Dispatch table line ${lineNo}: path traversal "${token}" is prohibited.`);
+            continue;
+          }
+          if (token.includes('<') && token.includes('>')) {
+            const placeholderIdx = token.indexOf('<');
+            const staticPrefix = token.slice(0, placeholderIdx);
+            if (staticPrefix.endsWith('/')) {
+              const hasMatch = indexPaths.some((p) => p.startsWith(staticPrefix));
+              if (!hasMatch) {
+                violations.push(
+                  `Dispatch table line ${lineNo}: template prefix "${token}" matches zero paths in INDEX.csv.`,
+                );
+              }
+              lastTemplatePrefix = staticPrefix;
+              lastDir = '';
+            }
+            continue;
+          }
+          if (token.endsWith('/')) {
+            const dir = token.slice(0, -1);
+            if (!dir || dir.includes('/..')) continue;
+            const hasMatch = indexPaths.some((p) => p.startsWith(`${dir}/`));
+            if (!hasMatch) {
+              violations.push(
+                `Dispatch table line ${lineNo}: directory "${token}" matches zero paths in INDEX.csv.`,
+              );
+            }
+            lastDir = dir;
+            rowConcreteDirs.push(dir);
+            continue;
+          }
+
+          const expanded = DatasetMapManager.expandBracePath(token);
+          if (expanded !== null) {
+            if (expanded.length === 0) {
+              violations.push(`Dispatch table line ${lineNo}: empty brace expression "${token}".`);
+              continue;
+            }
+            for (const item of expanded) {
+              if (!item.endsWith('.md')) continue;
+              let resolved = item;
+              if (!item.includes('/')) {
+                if (!lastDir) {
+                  violations.push(
+                    `Dispatch table line ${lineNo}: relative brace target "${item}" has no preceding directory.`,
+                  );
+                  continue;
+                }
+                resolved = `${lastDir}/${item}`;
+              }
+              if (!expectedSet.has(resolved)) {
+                violations.push(
+                  `Dispatch table line ${lineNo}: path "${resolved}" not found in INDEX.csv.`,
+                );
+              } else {
+                const slash = resolved.lastIndexOf('/');
+                if (slash > 0) {
+                  lastDir = resolved.slice(0, slash);
+                  lastTemplatePrefix = '';
+                }
+              }
+            }
+            continue;
+          }
+
+          if (token.endsWith('.md')) {
+            if (nativeMeta.has(token)) continue;
+            if (token.includes('/')) {
+              if (!expectedSet.has(token)) {
+                violations.push(
+                  `Dispatch table line ${lineNo}: path "${token}" not found in INDEX.csv.`,
+                );
+              } else {
+                lastDir = token.slice(0, token.lastIndexOf('/'));
+                lastTemplatePrefix = '';
+              }
+            } else if (lastTemplatePrefix) {
+              const suffix = `/${token}`;
+              const matched = indexPaths.some(
+                (p) =>
+                  (p.startsWith(lastTemplatePrefix) && p.endsWith(suffix)) ||
+                  rowConcreteDirs.some((d) => p === `${d}/${token}`),
+              );
+              if (!matched) {
+                violations.push(
+                  `Dispatch table line ${lineNo}: template target "${token}" matches zero paths under "${lastTemplatePrefix}" in INDEX.csv.`,
+                );
+              }
+            } else if (lastDir) {
+              const resolved = `${lastDir}/${token}`;
+              if (!expectedSet.has(resolved)) {
+                violations.push(
+                  `Dispatch table line ${lineNo}: path "${resolved}" not found in INDEX.csv.`,
+                );
+              }
+            } else {
+              violations.push(
+                `Dispatch table line ${lineNo}: bare Markdown filename "${token}" has no dataset directory prefix.`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Verifies that `agentsFile` is within the 24,000-byte ceiling, that its
+   * Passive Compressed Dataset Map matches `<rootDir>/INDEX.csv` 1:1, and that
+   * any Hub Composition Dispatch table cites strictly valid `INDEX.csv` paths.
    * @param {string} agentsFile
    * @param {string} rootDir
    * @returns {{agentsPath: string, entryCount: number, dirCount: number, bytes: number}}
@@ -3635,6 +4727,8 @@ export class DatasetMapManager {
       }
     }
 
+    DatasetMapManager.validateDispatchPaths(fileData.lines, indexData.paths, violations);
+
     if (violations.length > 0) {
       throw new CliError(
         1,
@@ -3651,19 +4745,23 @@ export class DatasetMapManager {
   }
 
   /**
-   * Validates structural, encoding, heading-hierarchy, keyed-item syntax,
-   * section key uniqueness, zero-implicit-authority, and size-ceiling rules
-   * for native AGENTS.md files under AGENTS-MD@core and agents-md-standard.
+   * Validates structural, encoding, heading-hierarchy, duplicate-heading,
+   * raw-HTML, fence-closure, keyed-item syntax, section key uniqueness,
+   * zero-implicit-authority, and mapped-hub size-ceiling rules for native
+   * `AGENTS.md` files under `AGENTS-MD@core` and `agents-md-standard`.
    * @param {string} agentsFile
    * @returns {{agentsPath: string, lines: number, bytes: number, violations: string[]}}
    */
   checkAgents(agentsFile) {
     const fileData = DatasetMapManager.readAgentsFile(agentsFile);
     const violations = [];
+    const docValidator = new DocumentValidator();
+    const isMappedHub =
+      fileData.lines.includes(DATASET_MAP_BEGIN) || fileData.lines.includes(DATASET_MAP_END);
 
-    if (fileData.buf.length > MAX_AGENTS_MAP_FILE_BYTES) {
+    if (isMappedHub && fileData.buf.length > MAX_AGENTS_MAP_FILE_BYTES) {
       violations.push(
-        `Agents file exceeds maximum size of ${MAX_AGENTS_MAP_FILE_BYTES} bytes (${fileData.buf.length} bytes).`,
+        `Mapped agents hub exceeds maximum size of ${MAX_AGENTS_MAP_FILE_BYTES} bytes (${fileData.buf.length} bytes).`,
       );
     }
     if (!fileData.text.endsWith('\n') || fileData.text.endsWith('\n\n')) {
@@ -3678,50 +4776,71 @@ export class DatasetMapManager {
     let inFence = false;
     let fenceChar = '';
     let fenceLen = 0;
+    let fenceOpenLine = -1;
     let h1Count = 0;
     let prevHeadingLevel = 0;
     let currentSectionTitle = '(root)';
     let currentSectionKeys = new Set();
     let lastHeadingLine = -1;
     let sectionHasContent = true;
+    /** @type {Map<number, Set<string>>} */
+    const siblingHeadings = new Map();
 
     for (let i = 0; i < fileData.lines.length; i += 1) {
       const line = fileData.lines[i];
       const lineNo = i + 1;
 
-      if (/[ \t]+$/.test(line)) {
-        violations.push(`Line ${lineNo}: trailing whitespace is prohibited.`);
-      }
-      if (!inFence && /\t/.test(line)) {
-        violations.push(`Line ${lineNo}: tab characters are prohibited outside code blocks.`);
+      if (/\t/.test(line)) {
+        violations.push(`Line ${lineNo}: literal tab characters are prohibited.`);
       }
 
       const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (fenceMatch) {
-        const marker = fenceMatch[1];
-        if (!inFence) {
-          inFence = true;
-          fenceChar = marker[0];
-          fenceLen = marker.length;
-        } else if (
-          marker[0] === fenceChar &&
-          marker.length >= fenceLen &&
+      if (inFence) {
+        if (
+          fenceMatch &&
+          fenceMatch[1][0] === fenceChar &&
+          fenceMatch[1].length >= fenceLen &&
           !fenceMatch[2].trim()
         ) {
+          if (/[ \t]+$/.test(line)) {
+            violations.push(`Line ${lineNo}: trailing whitespace on closing fence line is prohibited.`);
+          }
           inFence = false;
           fenceChar = '';
           fenceLen = 0;
+          fenceOpenLine = -1;
         }
         sectionHasContent = true;
         continue;
       }
-      if (inFence) {
+
+      if (fenceMatch && (fenceMatch[1][0] === '~' || !fenceMatch[2].includes('`'))) {
+        if (/[ \t]+$/.test(line)) {
+          violations.push(`Line ${lineNo}: trailing whitespace on fence line is prohibited.`);
+        }
+        inFence = true;
+        fenceChar = fenceMatch[1][0];
+        fenceLen = fenceMatch[1].length;
+        fenceOpenLine = lineNo;
         sectionHasContent = true;
         continue;
       }
 
+      if (/[ \t]+$/.test(line)) {
+        violations.push(`Line ${lineNo}: trailing whitespace outside code blocks is prohibited.`);
+      }
+
       if (line.trim().length === 0) {
         continue;
+      }
+
+      const strippedCode = docValidator.stripInlineCodeSpans(line);
+      const isDatasetMapMarker = line === DATASET_MAP_BEGIN || line === DATASET_MAP_END;
+      if (
+        !isDatasetMapMarker &&
+        /<(?:!--|!\[CDATA\[|![A-Z]|[?]|\/?[A-Za-z][\w-]*(?=[\s/>]))/.test(strippedCode)
+      ) {
+        violations.push(`Line ${lineNo}: raw HTML is prohibited.`);
       }
 
       const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
@@ -3732,6 +4851,8 @@ export class DatasetMapManager {
           );
         }
         const level = headingMatch[1].length;
+        const headingTitle = headingMatch[2].replace(/(?:^| +)#+ *$/, '').trim();
+        const headingKey = headingTitle.toLowerCase();
         if (level === 1) {
           h1Count += 1;
           if (lineNo !== 1) {
@@ -3742,8 +4863,21 @@ export class DatasetMapManager {
             `Line ${lineNo}: skipped heading level from H${prevHeadingLevel} to H${level}.`,
           );
         }
+        for (let deeper = level + 1; deeper <= 6; deeper += 1) {
+          siblingHeadings.delete(deeper);
+        }
+        let siblings = siblingHeadings.get(level);
+        if (!siblings) {
+          siblings = new Set();
+          siblingHeadings.set(level, siblings);
+        }
+        if (siblings.has(headingKey)) {
+          violations.push(`Line ${lineNo}: duplicate sibling heading "${headingTitle}".`);
+        }
+        siblings.add(headingKey);
+
         prevHeadingLevel = level;
-        currentSectionTitle = headingMatch[2].trim();
+        currentSectionTitle = headingTitle;
         currentSectionKeys = new Set();
         lastHeadingLine = lineNo;
         sectionHasContent = false;
@@ -3751,6 +4885,14 @@ export class DatasetMapManager {
       }
 
       sectionHasContent = true;
+
+      const badBulletMatch = /^(\s*)([*+])\s+(.*)$/.exec(line);
+      if (badBulletMatch) {
+        violations.push(
+          `Line ${lineNo}: unordered list marker "${badBulletMatch[2]}" is prohibited; use "- **Key:** Value" syntax.`,
+        );
+        continue;
+      }
 
       const unorderedMatch = /^(\s*)-\s+(.*)$/.exec(line);
       if (unorderedMatch) {
@@ -3785,6 +4927,9 @@ export class DatasetMapManager {
       }
     }
 
+    if (inFence) {
+      violations.push(`Unclosed fenced code block opened at line ${fenceOpenLine}.`);
+    }
     if (!sectionHasContent && lastHeadingLine !== -1) {
       violations.push(
         `Line ${lastHeadingLine}: heading "${currentSectionTitle}" has an empty section.`,
@@ -3809,15 +4954,19 @@ export class DatasetMapManager {
 /** Selects live structured blocks, ignoring examples nested inside other fences. */
 function modeDecisions(blob, filename, workspace, destination) {
   const text = UTF8_DECODER.decode(blob);
-  const recordName = /(?:^|[-_])(?:decision[-_](?:log|register)|phase(?:[-_][\w-]+)?[-_]report)(?:[-_][\w-]+)?\.md$/i;
-  const recordHeading = /^#{1,6} .*\b(?:decision (?:log|register)|phase(?: \d+)? report)\b/i;
+  const recordName =
+    /(?:^|[-_])(?:decision[-_](?:log|register|registry)|(?:deviation[-_])?waiver[-_]request|phase(?:[-_][\w-]+)?[-_]report)(?:[-_][\w-]+)?\.md$/i;
+  const recordHeading =
+    /^#{1,6} .*\b(?:decision (?:log|register|registry)|(?:deviation(?: and |\/|-)?)?waiver(?: request)?|phase(?: \d+)? report)\b/i;
+  const recordSpecId =
+    /^\*\*Specification ID:\*\* `(?:DECISION-(?:LOG|REGISTER|REGISTRY)|DEVIATION-WAIVER-REQUEST|PHASE-REPORT)@[a-z][a-z0-9-]*`\.$/;
   let isRecord = recordName.test(path.basename(filename));
   const blocks = [];
   let fence = '';
   let start = -1;
   const lines = text.split('\n');
   for (const [index, line] of lines.entries()) {
-    if (!fence && recordHeading.test(line)) isRecord = true;
+    if (!fence && (recordHeading.test(line) || recordSpecId.test(line))) isRecord = true;
     const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (!match) continue;
     if (!fence) {
@@ -3842,30 +4991,31 @@ function verifyModeException(loaded, record, destination) {
   const file = assertContainedNoSymlink(workspace, path.resolve(workspace, record), 'Exception record');
   assertRealFile(file, 'Exception record');
   if (path.extname(file) !== '.md' || fs.statSync(file).size > MAX_FILE_BYTES) {
-    throw new CliError(2, 'Expected a Markdown decision log or phase report within the size limit.');
+    throw new CliError(2, 'Expected a Markdown decision log, registry, waiver request, or phase report within the size limit.');
   }
-  const git = (args) => {
+  const runGit = (args, cwd) => {
     const result = spawnSync('git', args, {
-      cwd: workspace, timeout: 5000, maxBuffer: MAX_FILE_BYTES, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd, timeout: 5000, maxBuffer: MAX_FILE_BYTES, stdio: ['ignore', 'pipe', 'pipe'],
       env: {PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1'},
     });
     if (result.error || result.status !== 0) throw new CliError(2, 'Unable to verify the committed exception record.');
     return result.stdout;
   };
-  if (git(['rev-parse', '--show-toplevel']).toString().trimEnd() !== workspace) {
-    throw new CliError(2, '--workspace must be the repository owning the exception.');
-  }
-  const relative = path.relative(workspace, file);
+  const gitTopLevel = runGit(['rev-parse', '--show-toplevel'], workspace).toString().trimEnd();
+  assertRealDirectory(gitTopLevel, 'Git repository root');
+  assertContainedNoSymlink(gitTopLevel, workspace, 'Workspace', true);
+  const git = (args) => runGit(args, gitTopLevel);
+  const gitRelative = path.relative(gitTopLevel, file).split(path.sep).join('/');
   const head = git(['rev-parse', '--verify', 'HEAD']).toString().trimEnd();
-  const committed = git(['cat-file', 'blob', `${head}:${relative}`]);
-  if (!committed.equals(fs.readFileSync(file)) || !committed.equals(git(['cat-file', 'blob', `:${relative}`]))) {
+  const committed = git(['cat-file', 'blob', `${head}:${gitRelative}`]);
+  if (!committed.equals(fs.readFileSync(file)) || !committed.equals(git(['cat-file', 'blob', `:${gitRelative}`]))) {
     throw new CliError(2, 'Exception evidence differs from the committed record.');
   }
-  const matches = modeDecisions(committed, relative, workspace, destination);
+  const matches = modeDecisions(committed, gitRelative, workspace, destination);
   if (matches.length !== 1) throw new CliError(2, 'Expected one decision for this exact destination.');
   const records = git(['grep', '--no-textconv', '--threads=1', '-lz', '-e', '^```doc-creator-exception$', head, '--', '*.md']);
   for (const ref of UTF8_DECODER.decode(records).split('\0')) {
-    if (!ref || ref === `${head}:${relative}`) continue;
+    if (!ref || ref === `${head}:${gitRelative}`) continue;
     if (modeDecisions(git(['cat-file', 'blob', ref]), ref.slice(head.length + 1), workspace, destination).length) {
       throw new CliError(2, 'Multiple committed records decide this destination.');
     }
@@ -3885,12 +5035,12 @@ function verifyModeException(loaded, record, destination) {
   const limit = new Date(issued);
   const day = limit.getUTCDate();
   limit.setUTCDate(1);
-  limit.setUTCMonth(limit.getUTCMonth() + loaded.reviewCycleMonths);
+  limit.setUTCMonth(limit.getUTCMonth() + loaded.baseReviewCycleMonths);
   const last = new Date(limit);
   last.setUTCMonth(last.getUTCMonth() + 1, 0);
   limit.setUTCDate(Math.min(day, last.getUTCDate()));
   if (!Number.isFinite(limit.getTime()) || Date.parse(expires) > limit.getTime()) {
-    throw new CliError(2, 'Exception validity exceeds the configured review period.');
+    throw new CliError(2, 'Exception validity exceeds the configured base review period.');
   }
 }
 
@@ -3913,9 +5063,17 @@ function readDocumentInput() {
   return payload;
 }
 
-/** Pins each Linux directory while traversing the authorized document root. */
-function writeDocument(parsed, loaded) {
+/**
+ * Writes a document atomically inside `root`, pinning directories via Linux
+ * `/proc/self/fd` when available or falling back to portable segment-by-segment
+ * non-symlink directory traversal and atomic publish on non-Linux systems.
+ * @param {ReturnType<CliRunner['parseArgs']>} parsed
+ * @param {ReturnType<ControlPanel['load']>} loaded
+ * @param {{forcePortable?: boolean, inputBuffer?: Buffer}} [options]
+ */
+export function writeDocument(parsed, loaded, options = {}) {
   const root = assertRealDirectory(parsed.rootDir || loaded.workspaceRoot, 'Document root');
+  assertNoSymlinkPath(root, 'Document root');
   const target = path.resolve(root, parsed.files[0]);
   const relative = path.relative(root, target);
   if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
@@ -3923,40 +5081,88 @@ function writeDocument(parsed, loaded) {
   }
   const existing = parsed.revise ? fs.lstatSync(assertContainedNoSymlink(root, target, 'Revision target'), {bigint: true}) : null;
   if (existing && !existing.isFile()) throw new CliError(2, 'Revision requires an existing regular file.');
-  const payload = readDocumentInput();
+  const payload = options.inputBuffer ?? readDocumentInput();
   const mode = parsed.fileMode || DEFAULT_OUTPUT_MODE;
   if (!OCTAL_MODE_RE.test(mode)) throw new CliError(2, '--mode must be 0600 or 0640.');
   if (mode === '0640') verifyModeException(loaded, parsed.exception, target);
   else if (parsed.exception !== null) throw new CliError(2, '--exception applies only to mode 0640.');
-  const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-  const components = target.split(path.sep).filter(Boolean);
-  const name = components.pop();
-  let fd = fs.openSync(path.parse(root).root, flags);
-  try {
-    const rootDepth = root.split(path.sep).filter(Boolean).length;
-    for (const [depth, part] of components.entries()) {
-      const child = path.join('/proc/self/fd', String(fd), part);
-      let next;
-      try {
-        next = fs.openSync(child, flags);
-      } catch (err) {
-        if (err.code !== 'ENOENT' || parsed.revise || depth < rootDepth) throw err;
+
+  const useProcSelfFd =
+    options.forcePortable !== true &&
+    process.platform === 'linux' &&
+    fs.existsSync('/proc/self/fd');
+
+  if (useProcSelfFd) {
+    const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+    const components = target.split(path.sep).filter(Boolean);
+    const name = components.pop();
+    let fd = fs.openSync(path.parse(root).root, flags);
+    try {
+      const rootDepth = root.split(path.sep).filter(Boolean).length;
+      for (const [depth, part] of components.entries()) {
+        const child = path.join('/proc/self/fd', String(fd), part);
+        let next;
         try {
-          fs.mkdirSync(child, {mode: 0o700});
-        } catch (createError) {
-          if (createError.code !== 'EEXIST') throw createError;
+          next = fs.openSync(child, flags);
+        } catch (err) {
+          if (err.code !== 'ENOENT' || parsed.revise || depth < rootDepth) throw err;
+          try {
+            fs.mkdirSync(child, {mode: 0o700});
+          } catch (createError) {
+            if (createError.code !== 'EEXIST') throw createError;
+          }
+          next = fs.openSync(child, flags);
         }
-        next = fs.openSync(child, flags);
+        fs.closeSync(fd);
+        fd = next;
       }
+      const dir = path.join('/proc/self/fd', String(fd));
+      const file = path.join(dir, name);
+      new CatalogManager().atomicWriteFile(dir, file, payload, Number.parseInt(mode, 8), parsed.revise ? existing : 'create');
+    } finally {
       fs.closeSync(fd);
-      fd = next;
     }
-    const dir = path.join('/proc/self/fd', String(fd));
-    const file = path.join(dir, name);
-    new CatalogManager().atomicWriteFile(dir, file, payload, Number.parseInt(mode, 8), parsed.revise ? existing : 'create');
-  } finally {
-    fs.closeSync(fd);
+    return;
   }
+
+  const relParts = relative.split(path.sep);
+  relParts.pop();
+  let cur = root;
+  for (const part of relParts) {
+    cur = path.join(cur, part);
+    const st = lstatOrNull(cur);
+    if (st === null) {
+      if (parsed.revise) {
+        throw new CliError(2, `Revision parent directory does not exist: ${cur}`);
+      }
+      fs.mkdirSync(cur, {mode: 0o700});
+      const createdSt = lstatOrNull(cur);
+      if (createdSt === null || createdSt.isSymbolicLink() || !createdSt.isDirectory()) {
+        throw new CliError(2, `Failed to create real parent directory: ${cur}`);
+      }
+    } else if (st.isSymbolicLink()) {
+      throw new CliError(2, `Document destination traverses a symlink at ${cur}`);
+    } else if (!st.isDirectory()) {
+      throw new CliError(2, `Document parent must be a directory: ${cur}`);
+    }
+  }
+  const targetDir = assertContainedNoSymlink(root, path.dirname(target), 'Document parent', true);
+  if (!parsed.revise) {
+    const existingDest = lstatOrNull(target);
+    if (existingDest !== null) {
+      if (existingDest.isSymbolicLink()) {
+        throw new CliError(2, `Document destination must not be a symlink: ${target}`);
+      }
+      throw new CliError(2, `Document destination already exists (use --revise to update): ${target}`);
+    }
+  }
+  new CatalogManager().atomicWriteFile(
+    targetDir,
+    target,
+    payload,
+    Number.parseInt(mode, 8),
+    parsed.revise ? existing : 'create',
+  );
 }
 
 /**
@@ -3989,28 +5195,32 @@ export class CliRunner {
       '  node doc-creator.node.mjs --version | -V',
       '  node doc-creator.node.mjs --check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
       '  node doc-creator.node.mjs --resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]',
-      '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
-      '    Enforces operational dataset rules (zero cross-references, ## Contents TOC above 10 KiB or 80 lines, 30 KiB ceiling)',
-      '    automatically when --root is doc-operations, doc-requests, or contains INDEX.csv, or when --dataset-mode is set.',
+      '  node doc-creator.node.mjs --find-spec [--id <spec-id>] [--family <family>] [--query <text>] [--limit <n>] [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>] [<query...>]',
+      '    Query Tier-1 specification INDEX.csv and read only shortlisted .spec.md frontmatter without loading CATALOG.json.',
+      '  node doc-creator.node.mjs --check-doc <file...> [--root <dir>] [--operational-root <dir>] [--dataset-mode] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '    Enforces operational dataset rules (zero cross-references, foreign rule-ID prefix bans, ## Contents TOC above 10 KiB or 80 lines, 30 KiB ceiling)',
+      '    automatically when --root contains an operational INDEX.csv (domain,title,path,summary) or when --dataset-mode is set.',
+      '  node doc-creator.node.mjs --check-markdown <file...> [--profile <default|readme>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]',
+      '    Validate general or native Markdown files (byte hygiene, zero tabs, single LF, frontmatter whitespace, inline markdownlint directive scan, fail-closed markdownlint-cli2).',
       '  node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--config-dir <dir>] [--workspace <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]',
       '    Read UTF-8 stdin. Relative destinations use --root or the explicit workspace. --revise selects an existing file.',
-      '    For --mode 0640, supply a committed Markdown decision log or phase report relative to --workspace.',
+      '    For --mode 0640, supply a committed Markdown decision log, registry, waiver request, or phase report inside --workspace.',
       '    Use a doc-creator-exception fenced YAML block: criterion (CPS-003), status (approved), approver (base maintainer.role),',
       '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
       '  node doc-creator.node.mjs --check-index --root <dir>',
       '  node doc-creator.node.mjs --write-index --root <dir>',
       '  node doc-creator.node.mjs --check-agents <agents-file...>',
-      '    Validate native AGENTS.md encoding, line-1 H1 without YAML frontmatter, heading hierarchy,',
-      '    "- **Key:** Value" syntax, section key uniqueness, zero-implicit-authority clause, and 24,000-byte ceiling.',
+      '    Validate native AGENTS.md encoding, line-1 H1 without YAML frontmatter, heading hierarchy, duplicate sibling headings,',
+      '    raw HTML bans, closed code fences, zero tabs, "- **Key:** Value" syntax, section key uniqueness, zero-implicit-authority clause, and 24,000-byte ceiling on mapped hubs.',
       '  node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>',
       '  node doc-creator.node.mjs --write-map <agents-file> --root <dataset-root>',
       '    Synthesize or verify the delimited Passive Compressed Dataset Map (<!-- BEGIN DATASET MAP --> ... <!-- END DATASET MAP -->)',
-      '    against <dataset-root>/INDEX.csv while enforcing the 24,000-byte ceiling on <agents-file>.',
+      '    against <dataset-root>/INDEX.csv and verify Hub Composition Dispatch paths fail-closed within the 24,000-byte hub ceiling.',
       '',
       'Exit codes:',
       '  0  Success',
       '  1  Validation violation',
-      '  2  Usage error, symlink/filesystem/prerequisite failure, or unavailable optional validator',
+      '  2  Usage error, symlink/filesystem/prerequisite failure, or unavailable configured validator',
       '',
     ].join('\n');
   }
@@ -4044,13 +5254,23 @@ export class CliRunner {
    * @param {string[]} argv
    * @returns {{
    *   mode: string,
-   *   settingsKey: string | null,
    *   revise: boolean,
+   *   datasetMode: boolean,
    *   exception: string | null,
+   *   fileMode: string | null,
+   *   profile: string | null,
+   *   specId: string | null,
+   *   specFamily: string | null,
+   *   specQuery: string | null,
+   *   limit: number | null,
    *   configDir: string | null,
    *   workspaceDir: string | null,
    *   rootDir: string | null,
+   *   operationalRootDir: string | null,
    *   markdownlintConfig: string | null,
+   *   specsRoot: string | null,
+   *   specsAdapter: string | null,
+   *   specsCatalog: string | null,
    *   files: string[],
    * }}
    */
@@ -4067,9 +5287,15 @@ export class CliRunner {
     let datasetMode = false;
     let exception = null;
     let fileMode = null;
+    let profile = null;
+    let specId = null;
+    let specFamily = null;
+    let specQuery = null;
+    let limit = null;
     let configDir = null;
     let workspaceDir = null;
     let rootDir = null;
+    let operationalRootDir = null;
     let markdownlintConfig = null;
     let specsRoot = null;
     let specsAdapter = null;
@@ -4124,8 +5350,14 @@ export class CliRunner {
         case '--resolve-specs':
           setMode('resolve-specs');
           break;
+        case '--find-spec':
+          setMode('find-spec');
+          break;
         case '--check-doc':
           setMode('check-doc');
+          break;
+        case '--check-markdown':
+          setMode('check-markdown');
           break;
         case '--write-doc':
           setMode('write-doc');
@@ -4146,6 +5378,40 @@ export class CliRunner {
           fileMode = requireOptionValue(arg, i);
           i += 1;
           break;
+        case '--profile':
+          if (profile !== null) throw new CliError(2, 'Duplicate --profile.');
+          profile = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--id':
+          if (specId !== null) throw new CliError(2, 'Duplicate --id.');
+          specId = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--family':
+          if (specFamily !== null) throw new CliError(2, 'Duplicate --family.');
+          specFamily = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--query':
+          if (specQuery !== null) throw new CliError(2, 'Duplicate --query.');
+          specQuery = requireOptionValue(arg, i);
+          i += 1;
+          break;
+        case '--limit': {
+          if (limit !== null) throw new CliError(2, 'Duplicate --limit.');
+          const rawLimit = requireOptionValue(arg, i);
+          if (!/^[1-9][0-9]*$/.test(rawLimit)) {
+            throw new CliError(2, `Invalid --limit value "${rawLimit}": expected positive integer 1-${MAX_FIND_SPEC_LIMIT}.`);
+          }
+          const parsedLimit = Number.parseInt(rawLimit, 10);
+          if (parsedLimit < 1 || parsedLimit > MAX_FIND_SPEC_LIMIT) {
+            throw new CliError(2, `Out-of-range --limit value ${parsedLimit}: expected 1-${MAX_FIND_SPEC_LIMIT}.`);
+          }
+          limit = parsedLimit;
+          i += 1;
+          break;
+        }
         case '--specs-root':
           if (specsRoot !== null) throw new CliError(2, 'Duplicate --specs-root.');
           specsRoot = requireOptionValue(arg, i);
@@ -4201,6 +5467,13 @@ export class CliRunner {
           rootDir = requireOptionValue(arg, i);
           i += 1;
           break;
+        case '--operational-root':
+          if (operationalRootDir !== null) {
+            throw new CliError(2, 'Option --operational-root may only be provided once.');
+          }
+          operationalRootDir = requireOptionValue(arg, i);
+          i += 1;
+          break;
         case '--markdownlint-config':
           if (markdownlintConfig !== null) {
             throw new CliError(
@@ -4230,9 +5503,15 @@ export class CliRunner {
       datasetMode,
       exception,
       fileMode,
+      profile,
+      specId,
+      specFamily,
+      specQuery,
+      limit,
       configDir,
       workspaceDir,
       rootDir,
+      operationalRootDir,
       markdownlintConfig,
       specsRoot,
       specsAdapter,
@@ -4251,12 +5530,25 @@ export class CliRunner {
     if ((parsed.revise || parsed.exception !== null || parsed.fileMode !== null) && parsed.mode !== 'write-doc') {
       throw new CliError(2, '--mode, --revise, and --exception require --write-doc.');
     }
-    if (parsed.datasetMode && parsed.mode !== 'check-doc') {
-      throw new CliError(2, '--dataset-mode requires --check-doc.');
+    if ((parsed.datasetMode || parsed.operationalRootDir !== null) && parsed.mode !== 'check-doc') {
+      throw new CliError(2, '--dataset-mode and --operational-root require --check-doc.');
+    }
+    if (parsed.profile !== null && parsed.mode !== 'check-markdown') {
+      throw new CliError(2, '--profile requires --check-markdown.');
+    }
+    if (parsed.profile !== null && !Object.hasOwn(MARKDOWN_PROFILES, parsed.profile)) {
+      throw new CliError(
+        2,
+        `Invalid --profile "${parsed.profile}": expected one of ${Object.keys(MARKDOWN_PROFILES).join(', ')}.`,
+      );
+    }
+    if ((parsed.specId !== null || parsed.specFamily !== null || parsed.specQuery !== null || parsed.limit !== null) &&
+        parsed.mode !== 'find-spec') {
+      throw new CliError(2, '--id, --family, --query, and --limit require --find-spec.');
     }
     if ((parsed.specsRoot !== null || parsed.specsAdapter !== null || parsed.specsCatalog !== null) &&
-        parsed.mode !== 'resolve-specs') {
-      throw new CliError(2, '--specs-root, --specs-adapter, and --specs-catalog require --resolve-specs.');
+        parsed.mode !== 'resolve-specs' && parsed.mode !== 'find-spec') {
+      throw new CliError(2, '--specs-root, --specs-adapter, and --specs-catalog require --resolve-specs or --find-spec.');
     }
     const rejectExtras = (allowed) => {
       if (!allowed.configDir && parsed.configDir !== null) {
@@ -4293,6 +5585,20 @@ export class CliRunner {
       case 'resolve-specs':
         rejectExtras({configDir: true, workspaceDir: true});
         break;
+      case 'find-spec':
+        rejectExtras({configDir: true, workspaceDir: true, files: true});
+        if (
+          parsed.specId === null &&
+          parsed.specFamily === null &&
+          parsed.specQuery === null &&
+          parsed.files.length === 0
+        ) {
+          throw new CliError(
+            2,
+            '--find-spec requires --id <spec-id>, --family <family>, --query <text>, or positional query terms.',
+          );
+        }
+        break;
       case 'write-doc':
         rejectExtras({configDir: true, workspaceDir: true, rootDir: true, files: true});
         if (parsed.files.length !== 1 || !(parsed.rootDir || parsed.workspaceDir)) {
@@ -4309,6 +5615,17 @@ export class CliRunner {
         });
         if (parsed.files.length === 0) {
           throw new CliError(2, '--check-doc requires at least one <file> argument.');
+        }
+        break;
+      case 'check-markdown':
+        rejectExtras({
+          configDir: true,
+          workspaceDir: true,
+          markdownlintConfig: true,
+          files: true,
+        });
+        if (parsed.files.length === 0) {
+          throw new CliError(2, '--check-markdown requires at least one <file> argument.');
         }
         break;
       case 'check-index':
@@ -4360,9 +5677,18 @@ export class CliRunner {
         const policy = parsed.markdownlintConfig !== null
           ? path.resolve(parsed.markdownlintConfig)
           : ControlPanel.markdownlintPolicy(loaded);
+        const validator = new DocumentValidator(this.validatorOptions);
         if (policy !== null) {
-          const validator = new DocumentValidator(this.validatorOptions);
           validator.verifyMarkdownlintPolicy(policy);
+          validator.locateMarkdownlintBinary();
+        }
+        const readmePolicy = panel.locateDefaultMarkdownlintPolicy(
+          loaded.configDir,
+          loaded.workspaceRoot,
+          MARKDOWN_PROFILES.readme,
+        );
+        if (readmePolicy !== null) {
+          validator.verifyMarkdownlintPolicy(readmePolicy);
           validator.locateMarkdownlintBinary();
         }
         const suffix =
@@ -4374,17 +5700,37 @@ export class CliRunner {
       }
 
       case 'resolve-specs': {
-        const panel = new ControlPanel({
-          configDir: parsed.configDir || undefined,
+        const base = ControlPanel.resolveBaseContext({
+          configDir: parsed.configDir,
           workspaceDir: parsed.workspaceDir,
         });
-        const loaded = panel.load();
-        const resolved = SpecResolver.resolve(loaded, {
+        const resolved = SpecResolver.resolve(base, {
           specsRoot: parsed.specsRoot,
           specsAdapter: parsed.specsAdapter,
           specsCatalog: parsed.specsCatalog,
         });
         this.stdout(`${JSON.stringify(resolved, null, 2)}\n`);
+        return 0;
+      }
+
+      case 'find-spec': {
+        const base = ControlPanel.resolveBaseContext({
+          configDir: parsed.configDir,
+          workspaceDir: parsed.workspaceDir,
+        });
+        const resolved = SpecResolver.resolve(base, {
+          specsRoot: parsed.specsRoot,
+          specsAdapter: parsed.specsAdapter,
+          specsCatalog: parsed.specsCatalog,
+        });
+        const combinedQuery = [parsed.specQuery, ...parsed.files].filter(Boolean).join(' ').trim();
+        const found = SpecResolver.findSpecs(resolved, {
+          id: parsed.specId,
+          family: parsed.specFamily,
+          query: combinedQuery || null,
+          limit: parsed.limit ?? DEFAULT_FIND_SPEC_LIMIT,
+        });
+        this.stdout(`${JSON.stringify(found, null, 2)}\n`);
         return 0;
       }
 
@@ -4395,21 +5741,17 @@ export class CliRunner {
       }
 
       case 'check-doc': {
-        let policyPath = null;
-        if (parsed.markdownlintConfig !== null) {
-          policyPath = path.resolve(parsed.markdownlintConfig);
-        } else {
-          const panel = new ControlPanel({
-            configDir: parsed.configDir || undefined,
-            workspaceDir: parsed.workspaceDir,
-          });
-          const loaded = panel.load();
-          policyPath = ControlPanel.markdownlintPolicy(loaded);
-        }
+        const policyPath = ControlPanel.resolveMarkdownlintPolicy({
+          configDir: parsed.configDir,
+          workspaceDir: parsed.workspaceDir,
+          explicitPolicy: parsed.markdownlintConfig,
+          profile: 'default',
+        });
 
         const validator = new DocumentValidator(this.validatorOptions);
         const batch = validator.validateBatch(parsed.files, {
           rootDir: parsed.rootDir,
+          operationalRootDir: parsed.operationalRootDir,
           markdownlintConfigPath: policyPath,
           datasetMode: parsed.datasetMode,
         });
@@ -4426,6 +5768,40 @@ export class CliRunner {
         }
 
         const summary = `Checked ${batch.results.length} document(s): ${batch.hasViolations ? 'fail' : 'pass'} (markdownlint: ${batch.markdownlintStatus})\n`;
+        if (batch.hasViolations) {
+          this.stderr(summary);
+          return 1;
+        }
+        this.stdout(summary);
+        return 0;
+      }
+
+      case 'check-markdown': {
+        const activeProfile = /** @type {'default' | 'readme'} */ (parsed.profile || 'default');
+        const policyPath = ControlPanel.resolveMarkdownlintPolicy({
+          configDir: parsed.configDir,
+          workspaceDir: parsed.workspaceDir,
+          explicitPolicy: parsed.markdownlintConfig,
+          profile: activeProfile,
+        });
+
+        const validator = new DocumentValidator(this.validatorOptions);
+        const batch = validator.validateMarkdownBatch(parsed.files, {
+          markdownlintConfigPath: policyPath,
+        });
+
+        for (const res of batch.results) {
+          if (res.violations.length === 0) {
+            this.stdout(`OK: ${res.filePath}\n`);
+          } else {
+            this.stderr(`FAIL: ${res.filePath}\n`);
+            for (const msg of res.violations) {
+              this.stderr(`  - ${msg}\n`);
+            }
+          }
+        }
+
+        const summary = `Checked ${batch.results.length} markdown file(s): ${batch.hasViolations ? 'fail' : 'pass'} (profile: ${activeProfile}, markdownlint: ${batch.markdownlintStatus})\n`;
         if (batch.hasViolations) {
           this.stderr(summary);
           return 1;

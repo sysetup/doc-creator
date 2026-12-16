@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` | Yes |
+| `2.0.x` | Yes |
+| `1.0.x` | No |
 
 ## Reporting a vulnerability
 
@@ -21,9 +22,9 @@ Submit vulnerability reports privately using **GitHub Security Advisories** (pri
 
 `doc-creator` enforces the following defensive invariants across [scripts/doc-creator.node.mjs](scripts/doc-creator.node.mjs) and [instructions/creator-control-panel-standard.md](instructions/creator-control-panel-standard.md):
 
-- **Zero symlink traversal:** Symlinks anywhere along configuration directories, `settings.md`, sparse workspace overrides, specification roots/adapters/catalogs, optional validator policies, destination paths, or staging trees are rejected fail-closed with exit code `2`.
-- **Strict path containment:** Relative write destinations, specification adapters, specification catalogs, relative Markdown links, and staging catalog entries must resolve strictly within their authorized containment roots without parent-directory escape.
-- **Restrictive permissions:** Configuration directories and `settings.md` reject world-writable modes (`mode & 0o002 === 0`). Authored deliverables default to mode `0600`. Mode `0640` (`--mode 0640`) is accepted only when `--workspace` and a current, non-expired, approved `CPS-003` exception record matching the exact mode and destination are verified before any directory or file write occurs.
-- **Atomic file writes:** Deliverables and generated staging catalogs are persisted using temporary files with explicit `write -> fsync -> rename` semantics so interrupted or failed writes never corrupt existing targets or leave partial output behind.
-- **Fail-closed configuration and validation:** Invalid `settings.md`, missing targets, or an unavailable configured optional validator (`config/markdownlint.jsonc` or `--markdownlint-config` without a readable non-symlink policy file and accessible `markdownlint-cli2` binary) halt immediately with deterministic non-zero exit codes (`1` or `2`).
+- **Zero symlink traversal:** Symlinks anywhere along full ancestor paths of configuration directories, `settings.md`, sparse workspace overrides, specification roots/adapters/catalogs, `markdownlint*.jsonc` policies, destination paths, or dataset trees are rejected fail-closed with exit code `2`.
+- **Strict path containment:** Relative write destinations, specification adapters (`<doc-creator-root>`), specification catalogs (`<specs-root>`), relative Markdown links, and dataset catalog entries must resolve strictly within their authorized containment roots without parent-directory escape.
+- **Restrictive permissions:** Configuration directories, `settings.md`, `config/licenses/`, `markdownlint*.jsonc` policies (and parent directories), specification roots/adapters/catalogs (and optional `CATALOG.json`), and dataset `INDEX.csv` files reject world-writable modes (`mode & 0o002 === 0`). Authored deliverables default to mode `0600`. Mode `0640` (`--mode 0640`) is accepted only when `--workspace` and a current, non-expired, committed `CPS-003` exception record matching the exact mode, destination, base host `maintainer.role`, and base host `document.review_cycle_months` are verified before any directory or file write occurs.
+- **Atomic file writes:** Deliverables, updated agent hubs, and generated dataset catalogs are persisted using temporary files with explicit `write -> fsync -> rename` semantics (and Linux `/proc/self/fd` directory pinning with portable non-symlink fallback) so interrupted or failed writes never corrupt existing targets or leave partial output behind.
+- **Fail-closed configuration and validation:** Incomplete or malformed 19-key `settings.md`, invalid workspace overrides, missing targets, broken `Hub Composition Dispatch` paths, or an unavailable configured/required `markdownlint-cli2` policy or binary halt immediately with deterministic non-zero exit codes (`1` or `2`).
 - **Zero secrets in configuration:** `config/settings.md`, `config/settings.example.md`, and sparse workspace overrides must never store passwords, API tokens, private keys, certificates, or personal credentials (`CPS-005`).
