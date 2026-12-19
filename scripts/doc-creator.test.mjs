@@ -1,6 +1,6 @@
 /**
  * Native node:test positive and negative regression test suite for
- * doc-creator.node.mjs (v2.0.0).
+ * doc-creator.node.mjs (v2.1.0).
  *
  * Usage:
  *   node --test scripts/doc-creator.test.mjs
@@ -11,7 +11,7 @@ import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, {after} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 import {
@@ -19,6 +19,7 @@ import {
   ControlPanel,
   DATASET_MAP_BEGIN,
   DATASET_MAP_END,
+  DocumentValidator,
   VERSION,
   isOperationalDatasetRoot,
   writeDocument,
@@ -72,13 +73,32 @@ function execCli(argv, options = {}) {
   };
 }
 
+function fixtureRoot() {
+  // Coherence checks reject world-writable ancestors including the system /tmp.
+  let base = os.tmpdir();
+  if (!process.env.TMPDIR || fs.realpathSync(base) === '/tmp') {
+    base = path.join(process.cwd(), '.agent-tmp');
+    if (fs.mkdirSync(base, {recursive: true, mode: 0o700}) !== undefined) {
+      after(() => {
+        if (fs.readdirSync(base).length === 0) fs.rmdirSync(base);
+      });
+    }
+    const stat = fs.lstatSync(base);
+    assert.ok(stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o077) === 0,
+      'Expected a private, account-owned .agent-tmp directory');
+  }
+  return base;
+}
+
+const FIXTURE_ROOT = fixtureRoot();
+
 /**
  * Creates a private mode-0700 temporary directory cleaned up automatically.
  * @param {import('node:test').TestContext} t
  * @returns {string}
  */
 function makeTempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-creator-test-'));
+  const dir = fs.mkdtempSync(path.join(FIXTURE_ROOT, 'doc-creator-test-'));
   fs.chmodSync(dir, 0o700);
   t.after(() => {
     fs.rmSync(dir, {recursive: true, force: true});
@@ -239,16 +259,17 @@ function setupSpecsDir(specsDir, opts = {}) {
   }
 }
 
-test('CLI version is 2.0.0 and --help succeeds', () => {
-  assert.equal(VERSION, '2.0.0');
+test('CLI version is 2.1.0 and --help succeeds', () => {
+  assert.equal(VERSION, '2.1.0');
   const ver = runCli(['--version']);
   assert.equal(ver.code, 0);
-  assert.equal(ver.stdout.trim(), '2.0.0');
+  assert.equal(ver.stdout.trim(), VERSION);
 
   const help = runCli(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /--check-markdown/);
   assert.match(help.stdout, /--find-spec/);
+  assert.match(help.stdout, /--check-coherence --root/);
   assert.doesNotMatch(help.stdout, /doc-requests/);
 });
 
@@ -629,7 +650,7 @@ test('--check-markdown validates default and readme profiles, rejects directives
   assert.equal(runCli(['--check-markdown', '--config-dir', configDir, tabFile]).code, 1);
 });
 
-test('--check-agents and --check-map enforce EOF fence, */+ bullets, HTML, duplicate headings, hub-only 24KB cap, and Dispatch paths', (t) => {
+test('--check-agents, --check-map and --check-coherence enforce native hub and Dispatch checks', (t) => {
   const tmp = makeTempDir(t);
   const datasetDir = path.join(tmp, 'ops');
   const docPath = path.join(datasetDir, 'core', 'alpha-standard.md');
@@ -712,6 +733,12 @@ test('--check-agents and --check-map enforce EOF fence, */+ bullets, HTML, dupli
   writeFixture(hubPath, baseHub);
   assert.equal(runCli(['--write-map', hubPath, '--root', datasetDir]).code, 0);
   assert.equal(runCli(['--check-map', hubPath, '--root', datasetDir]).code, 0);
+  const checkHub = ['--check-coherence', '--root', datasetDir, '--hub', hubPath];
+  assert.equal(runCli(checkHub).code, 0);
+  const mapped = fs.readFileSync(hubPath, 'utf8');
+  writeFixture(hubPath, mapped.replace('{alpha-standard.md}', '{missing-guide.md}'));
+  assert.equal(runCli(checkHub).code, 1);
+  writeFixture(hubPath, mapped);
 
   // Break Dispatch path -> MUST fail exit 1
   const brokenHub = fs
@@ -721,6 +748,328 @@ test('--check-agents and --check-map enforce EOF fence, */+ bullets, HTML, dupli
   const brokenMapRes = runCli(['--check-map', hubPath, '--root', datasetDir]);
   assert.equal(brokenMapRes.code, 1);
   assert.match(brokenMapRes.stderr, /core\/missing-guide\.md/);
+  const coherence = runCli(checkHub);
+  assert.equal(coherence.code, 1);
+  assert.match(coherence.stderr, /hub-mismatch: .*core\/missing-guide\.md/);
+  writeFixture(hubPath, mapped);
+  writeFixture(docPath, buildValidDoc({title: 'Renamed operational standard'}));
+  assert.equal(runCli(checkHub).code, 1);
+});
+
+/** Build independent metadata by default, retaining three shared topics. */
+function coherenceDoc(name, body) {
+  return buildValidDoc({title: `${name} standard`, body}).replace('sample operational', `${name} operational`);
+}
+
+/** Exercise the public CLI including the output channel and process status contract. */
+function coherenceReport(root, expected, ...options) {
+  const args = ['--check-coherence', '--root', root, '--format', 'json', ...options];
+  const result = runCli(args);
+  assert.equal(result.code, expected, result.stderr || result.stdout);
+  assert.equal(result.stderr, '');
+  assert.deepEqual(runCli(args), result);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(report), ['diagnostics', 'documents', 'overlaps', 'sharedDomainSeries']);
+  return report;
+}
+
+test('--check-coherence distinguishes declarations, references and local rollback steps at depths 1–3', (t) => {
+  const root = makeTempDir(t);
+  const rollback = '### Rollback procedure\n\n1. **`RB-01` Restore:** Restore prior bytes.';
+  const first = [
+    '## Rules', '', '| Rule | Action |', '| --- | --- |', '| ABC-001 Check references | Review. |',
+    '| `DEF-01` | Start. |', '', rollback,
+  ].join('\n');
+  const second = [
+    '## ABC-002 Continuation', '', 'Refer to ABC-001 and DEF-01.', '',
+    '- **`DEF-02` Finish:** Record.', '', '**ABC-001 through ABC-002**', '',
+    '```text', '## ABC-001', '**DEF-01**', '```', '', rollback,
+    '', '## Examples', '', '**ABC-001**', '', '## References', '', '### DEF-01',
+  ].join('\n');
+  writeFixture(path.join(root, 'one/first-standard.md'), coherenceDoc('First', first));
+  const leaf = path.join(root, 'one/sub/second-standard.md');
+  writeFixture(leaf, coherenceDoc('Second', second));
+  writeFixture(path.join(root, 'one/sub/inner/third-standard.md'),
+    coherenceDoc('Third', '| Reference | Reason |\n| --- | --- |\n| ABC-001 | Review. |'));
+  const ok = coherenceReport(root, 0);
+  assert.equal(ok.documents, 3);
+  assert.deepEqual(ok.diagnostics, []);
+  assert.deepEqual(ok.sharedDomainSeries.map((entry) => entry.value).sort(), ['ABC', 'DEF']);
+  assert.equal(ok.overlaps.length, 3);
+  writeFixture(leaf, coherenceDoc('Second', second.replace(rollback, rollback + '\n1. **RB-01**')));
+  assert.equal(coherenceReport(root, 1).diagnostics[0].value, 'RB-01');
+});
+
+test('DocumentValidator scanner ignores nested fenced/indented code and qualified reference headings while preserving nested lists and rollback substeps', () => {
+  // 1. Four-space fenced code block nested inside an ordered list
+  const listFenced = [
+    '1. Example step:',
+    '',
+    '    ```markdown',
+    '    **ABC-001** Example',
+    '    ```',
+    '',
+    '## ABC-002 Apply',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(listFenced, 0)], [
+    {id: 'ABC-002', prefix: 'ABC', line: 7, local: false},
+  ]);
+  const listFencedPrefixCheck = [
+    '1. Example step:',
+    '',
+    '    ```markdown',
+    '    - **XYZ-001** Example',
+    '    ```',
+    '',
+    '## ABC-002 Apply',
+  ];
+  assert.deepEqual(DocumentValidator.extractLocalDefinedPrefixes(listFencedPrefixCheck, 0), new Set(['ABC']));
+
+  // 2. Indented code block (4 spaces and leading tab) outside list context
+  const indentedCode = [
+    'Example block:',
+    '',
+    '    ## ABC-001',
+    '\t- **XYZ-001** Tab code',
+    '## ABC-002 Apply',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(indentedCode, 0)], [
+    {id: 'ABC-002', prefix: 'ABC', line: 5, local: false},
+  ]);
+  assert.deepEqual(DocumentValidator.extractLocalDefinedPrefixes(indentedCode, 0), new Set(['ABC']));
+
+  // 3. Qualified reference headings (Normative references, Informative references) with ID-headed tables
+  const normativeRefs = [
+    '## Normative references',
+    '',
+    '| ID | Title |',
+    '| --- | --- |',
+    '| ABC-001 | External |',
+    '',
+    '## ABC-002 Apply',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(normativeRefs, 0)], [
+    {id: 'ABC-002', prefix: 'ABC', line: 7, local: false},
+  ]);
+  const informativeRefs = [
+    '## Informative references',
+    '',
+    '| ID | Title |',
+    '| --- | --- |',
+    '| XYZ-001 | Related |',
+    '',
+    '## ABC-002 Apply',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(informativeRefs, 0)], [
+    {id: 'ABC-002', prefix: 'ABC', line: 7, local: false},
+  ]);
+  assert.deepEqual(DocumentValidator.extractLocalDefinedPrefixes(informativeRefs, 0), new Set(['ABC']));
+
+  // 4. Positive nested list declarations remain recognized with accurate 1-based lines
+  const nestedLists = [
+    '1. Parent:',
+    '    - **ABC-001** Nested rule',
+    '- Parent:',
+    '  - **ABC-002** Nested rule',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(nestedLists, 0)], [
+    {id: 'ABC-001', prefix: 'ABC', line: 2, local: false},
+    {id: 'ABC-002', prefix: 'ABC', line: 4, local: false},
+  ]);
+  assert.deepEqual(DocumentValidator.extractLocalDefinedPrefixes(nestedLists, 0), new Set(['ABC']));
+
+  // 5. Rollback procedure local 2-digit substep scoping remains preserved
+  const rollbackLines = [
+    '### Rollback procedure',
+    '',
+    '1. **`RB-01` Restore:** Restore prior bytes.',
+    '',
+    '## ABC-003 Finalize',
+  ];
+  assert.deepEqual([...DocumentValidator.definitions(rollbackLines, 0)], [
+    {id: 'RB-01', prefix: 'RB', line: 3, local: true},
+    {id: 'ABC-003', prefix: 'ABC', line: 5, local: false},
+  ]);
+});
+
+test('--check-coherence passes on nested fenced/indented code and qualified reference tables, and fails on genuine nested list duplicate IDs', (t) => {
+  const root = makeTempDir(t);
+  const alphaPath = 'core/alpha-standard.md';
+  const betaPath = 'other/beta-standard.md';
+  const alphaDoc = coherenceDoc('Alpha', [
+    '## ABC-001 Base rule',
+    '',
+    '### Rollback procedure',
+    '',
+    '1. **RB-01** Restore alpha state.',
+  ].join('\n'));
+  const betaCleanBody = [
+    '1. Example step:',
+    '',
+    '    ```markdown',
+    '    **ABC-001** Nested fenced example',
+    '    ```',
+    '',
+    'Indented example:',
+    '',
+    '    ## ABC-001',
+    '    **ABC-001** Four-space indented example',
+    '',
+    '## Normative references',
+    '',
+    '| ID | Title |',
+    '| --- | --- |',
+    '| ABC-001 | Alpha base rule |',
+    '',
+    '## Informative references',
+    '',
+    '| ID | Title |',
+    '| --- | --- |',
+    '| ABC-001 | Alpha base rule |',
+    '',
+    '## Rules',
+    '',
+    '1. Parent:',
+    '    - **DEF-001** Nested ordered-child rule',
+    '- Parent:',
+    '  - **DEF-002** Nested unordered-child rule',
+    '',
+    '### Rollback procedure',
+    '',
+    '1. **RB-01** Restore beta state.',
+  ].join('\n');
+  writeFixture(path.join(root, alphaPath), alphaDoc);
+  writeFixture(path.join(root, betaPath), coherenceDoc('Beta', betaCleanBody));
+
+  const ok = coherenceReport(root, 0);
+  assert.equal(ok.documents, 2);
+  assert.deepEqual(ok.diagnostics, []);
+
+  // Genuine nested list duplicate ID MUST fail with exit 1 and accurate 1-based line numbers
+  const betaDupDoc = coherenceDoc('Beta', [
+    betaCleanBody,
+    '',
+    '1. Duplicate parent:',
+    '    - **ABC-001** Duplicate nested rule',
+  ].join('\n'));
+  writeFixture(path.join(root, betaPath), betaDupDoc);
+
+  const failed = coherenceReport(root, 1);
+  const dupId = failed.diagnostics.find((entry) => entry.code === 'duplicate-id' && entry.value === 'ABC-001');
+  assert.ok(dupId, 'Expected duplicate-id diagnostic for nested list ABC-001');
+  const lineOf = (doc, token) => doc.split('\n').findIndex((row) => row.includes(token)) + 1;
+  assert.deepEqual(dupId.locations, [
+    {dataset: 'root', line: lineOf(alphaDoc, '## ABC-001 Base rule'), path: alphaPath},
+    {dataset: 'root', line: lineOf(betaDupDoc, '- **ABC-001** Duplicate nested rule'), path: betaPath},
+  ]);
+});
+
+test('--check-coherence detects normalized collisions within and across datasets with both source lines', (t) => {
+  const root = makeTempDir(t);
+  const alpha = 'core/alpha-standard.md';
+  const beta = 'core/beta-standard.md';
+  const a = coherenceDoc('Alpha', '## ABC-001 Review\n\n**DEF-01** Start.');
+  const b = coherenceDoc('ALPHA', '- **ABC-001**\n\n| DEF-01 | Start. |')
+    .replaceAll('ALPHA standard', 'ALPHA   standard').replace('ALPHA operational', 'ALPHA   operational');
+  writeFixture(path.join(root, alpha), a);
+  const other = makeTempDir(t);
+  for (const peer of [true, false]) {
+    writeFixture(path.join(peer ? other : root, beta), b);
+    const result = coherenceReport(root, 1, ...(peer ? ['--peer-root', other] : []));
+    assert.deepEqual(result.diagnostics.map((entry) => entry.code),
+      ['duplicate-id', 'duplicate-id', 'duplicate-summary', 'duplicate-title']);
+    for (const {code, locations, value} of result.diagnostics) {
+      const token = code === 'duplicate-id' ? value : code === 'duplicate-title' ? 'title:' : 'description:';
+      const line = (doc) => doc.split('\n').findIndex((row) => row.includes(token)) + 1;
+      assert.deepEqual(locations, [
+        {dataset: 'root', line: line(a), path: alpha},
+        {dataset: peer ? 'peer' : 'root', line: line(b), path: beta},
+      ]);
+    }
+  }
+});
+
+test('--check-coherence keeps domain policies local and enforces primary path exclusions', (t) => {
+  const root = makeTempDir(t);
+  const peer = makeTempDir(t);
+  const rel = 'other/beta-standard.md';
+  writeFixture(path.join(root, 'core/alpha-standard.md'), coherenceDoc('Alpha', '**ABC-001**'));
+  writeFixture(path.join(peer, rel), coherenceDoc('Beta', '**ABC-002**'));
+  const options = ['--allowed-domains', 'core,extra', '--forbid-relpath', rel,
+    '--forbid-relpath', 'core/other-standard.md'];
+  const text = runCli(['--check-coherence', '--root', root, '--peer-root', peer, ...options]);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /Coherence: 2 document\(s\), 0 violation/);
+  writeFixture(path.join(root, rel), coherenceDoc('Beta', '**ABC-002**'));
+  assert.deepEqual(coherenceReport(root, 1, ...options).diagnostics.map((entry) => entry.code),
+    ['cross-domain-prefix', 'disallowed-domain', 'forbidden-path']);
+  writeFixture(path.join(peer, 'third/gamma-standard.md'), coherenceDoc('Gamma', '**ABC-003**'));
+  assert.ok(coherenceReport(root, 1, '--peer-root', peer).diagnostics.some(
+    (entry) => entry.code === 'cross-domain-prefix' && entry.locations[0].dataset === 'peer'));
+});
+
+test('--check-coherence compares topic sets at the inclusive threshold and needs exclusions on both sides', (t) => {
+  const root = makeTempDir(t);
+  const peer = makeTempDir(t);
+  const add = (doc, topic) => doc.replace('use_when:', `  - "${topic}"\nuse_when:`);
+  const a = add(coherenceDoc('Alpha', '**ABC-001**'), 'quality');
+  const b = add(coherenceDoc('Beta', '**DEF-001**'), 'tools');
+  const without = (doc) => doc.replace(/not_for:\n  - .*\n/, '');
+  const opts = ['--peer-root', peer];
+  for (const [left, right] of [[a, b], [without(a), b], [a, without(b)], [without(a), without(b)]]) {
+    writeFixture(path.join(root, 'core/alpha-standard.md'), left);
+    writeFixture(path.join(peer, 'other/beta-standard.md'), right);
+    const bounded = left === a && right === b;
+    for (const extra of [[], ['--overlap-threshold', '0.60'], ['--overlap-threshold', '0.59']]) {
+      const report = coherenceReport(root, bounded ? 0 : 1, ...opts, ...extra);
+      const [entry] = bounded ? report.overlaps : report.diagnostics;
+      assert.equal(entry.value, 3 / 5);
+      assert.equal(entry.code, bounded ? 'bounded-overlap' : 'unbounded-overlap');
+    }
+    assert.deepEqual(coherenceReport(root, 0, ...opts, '--overlap-threshold', '0.61').overlaps, []);
+  }
+});
+
+test('--check-coherence rejects invalid arguments and unsafe primary, peer and hub inputs', (t) => {
+  const root = makeTempDir(t);
+  writeFixture(path.join(root, 'core/alpha-standard.md'), buildValidDoc());
+  const base = ['--check-coherence', '--root', root];
+  const invalid = (args) => assert.equal(runCli(args).code, 2, args.join(' '));
+  invalid(['--check-coherence']);
+  invalid(['--check-index', '--root', root, '--format', 'json']);
+  for (const extra of [
+    ['--check-coherence'], ['--root', root], ['--peer-root', root], ['--peer-root', path.join(root, 'core')],
+    ['--format', 'yaml'], ['--format', 'json', '--format', 'json'], ['--hub'], ['--workspace', root],
+    ['--allowed-domains', 'core,core'], ['--allowed-domains', 'core,'], ['--allowed-domains', 'a/b'],
+    ['--forbid-relpath', '../bad.md'], ['--forbid-relpath', '/core/bad-path.md'],
+    ['--forbid-relpath', 'core/one-rule.md', '--forbid-relpath', 'core/one-rule.md'],
+    ...['NaN', 'Infinity', '0', '-1', '1.01', '0x1', '1e999'].map((v) => ['--overlap-threshold', v]),
+  ]) invalid([...base, ...extra]);
+  const tmp = makeTempDir(t);
+  const unsafe = (dir) => {
+    invalid(['--check-coherence', '--root', dir]);
+    invalid([...base, '--peer-root', dir]);
+  };
+  const dir = path.join(tmp, 'other');
+  unsafe(dir);
+  fs.mkdirSync(dir, {mode: 0o700});
+  unsafe(dir);
+  const leaf = path.join(dir, 'core/beta-standard.md');
+  writeFixture(leaf, '# Missing metadata\n');
+  unsafe(dir);
+  writeFixture(leaf, coherenceDoc('Beta', '**DEF-001**'), 0o602);
+  unsafe(dir);
+  fs.chmodSync(leaf, 0o600);
+  fs.chmodSync(dir, 0o702);
+  unsafe(dir);
+  fs.chmodSync(dir, 0o700);
+  const alias = path.join(tmp, 'alias');
+  fs.symlinkSync(dir, alias);
+  unsafe(alias);
+  unsafe(path.join(alias, 'core'));
+  invalid([...base, '--hub', path.join(alias, 'core/beta-standard.md')]);
+  fs.symlinkSync(leaf, path.join(dir, 'core/link-standard.md'));
+  unsafe(dir);
 });
 
 test('--check-index / --write-index support .git-less exports, Git worktrees, and reject .MD and stray non-md files', (t) => {

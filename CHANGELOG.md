@@ -2,6 +2,15 @@
 
 Notable changes to this package are recorded here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). One semantic version governs the entire package.
 
+## Unreleased
+
+Version `2.1.0` adds a read-only dataset check to the [CLI](scripts/doc-creator.node.mjs).
+
+### Added
+
+- [`--check-coherence`](README.md#dataset-coherence) detects conflicting declarations, duplicate titles and opening summaries, and topic overlaps without explicit exclusions. It supports a peer dataset, optional hub verification, primary domain and path policies, and deterministic JSON diagnostics with source locations.
+- [Regression tests](scripts/doc-creator.test.mjs) cover declaration scope, peer boundaries, threshold equality, map drift, invalid arguments and unsafe input trees.
+
 ## 2.0.0
 
 Released 2026-12-16. Hardens the Layer 1 control plane and validator, unifies Markdown L1 ownership inside `doc-creator/`, migrates declarative settings to `config/settings.md`, and retires legacy staging-inbox defaults.

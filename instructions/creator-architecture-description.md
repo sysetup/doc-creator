@@ -48,7 +48,7 @@ not_for:
 
 - **Primary entity:** The portable two-layer documentation and operational-guidance architecture separating **Layer 1 (Document Generator)** in `doc-creator/` from **Layer 2 (Operational Guidance Plane)** integrated through sibling conventions, Git-native authoring, and CLI flags.
 - **Boundary and environment:** Operates inside a portable package root (workspace-local or user-installed, resolved dynamically without hardcoded user-home paths) in any environment providing a Node.js ESM runtime and `markdownlint-cli2`. Consumes configured read-only specification collections and emits verified standalone, native-surface, or operational dataset Markdown files inside authorized write boundaries.
-- **Described configuration and maturity:** Production release architecture (`2.0.0`, first-party semantic versioning starting at `1.0.0`; `0.x` identifiers are reserved and prohibited). Layer 1 (`doc-creator/` paired with a sibling or CLI-specified specification library) is self-contained and operational; external sibling operational datasets (such as `../doc-operations/` or adopting organization dataset repositories) integrate strictly through header-driven catalog detection, CLI flags, and documented interface boundaries, while declarative instance defaults live in Git-ignored `config/settings.md`.
+- **Described configuration and maturity:** Package architecture (`2.1.0`, first-party semantic versioning starting at `1.0.0`; `0.x` identifiers are reserved and prohibited). Layer 1 (`doc-creator/` paired with a sibling or CLI-specified specification library) is self-contained and operational; external sibling operational datasets (such as `../doc-operations/` or adopting organization dataset repositories) integrate strictly through header-driven catalog detection, CLI flags, and documented interface boundaries, while declarative instance defaults live in Git-ignored `config/settings.md`.
 - **Purpose and intended audience:** Gives the `Documentation Authority`, architects, document authors, skill maintainers, integrators, and reviewers a coherent architectural baseline defining layer boundaries, runtime authoring flow, configuration separation, sole Layer 1 Markdown L1 ownership, tooling allocation, and the generic operational dataset taxonomy contract.
 - **Controlling architectural basis:**
 
@@ -56,7 +56,7 @@ not_for:
 | --- | --- | --- | --- |
 | Generator isolation | Layer 1 package contract (`doc-creator/`) | Active | Keeps the autonomous document generator decoupled from immutable specification libraries and from organization-specific operational datasets. |
 | Declarative settings and tracked policies | [creator-control-panel-standard.md](creator-control-panel-standard.md) | Active | Centralizes Git-ignored instance defaults in `config/settings.md` (templated by `config/settings.example.md`) alongside tracked `config/markdownlint.jsonc`, `config/markdownlint-readme.jsonc`, and `config/licenses/`. |
-| Zero-dependency verification and Markdown L1 ownership | `../scripts/doc-creator.node.mjs` (`2.0.0`, Option 2A) | Active | Provides pure Node.js ESM verification (`--check-doc`, `--check-markdown [--profile readme]`, `--check-agents`, `--check-map`, `--check-index`, `--find-spec`) using `node:*` built-ins only, paired with fail-closed `markdownlint-cli2` stdin execution and sole Layer 1 ownership of universal Markdown L1 hygiene. |
+| Zero-dependency verification and Markdown L1 ownership | `../scripts/doc-creator.node.mjs` (`2.1.0`, Option 2A) | Active | Provides pure Node.js ESM verification (`--check-doc`, `--check-markdown [--profile readme]`, `--check-agents`, `--check-map`, `--check-index`, `--check-coherence`, `--find-spec`) using `node:*` built-ins only, paired with fail-closed `markdownlint-cli2` stdin execution and sole Layer 1 ownership of universal Markdown L1 hygiene. |
 | Authoring workflow and adapter contract | [creator-document-authoring-procedure.md](creator-document-authoring-procedure.md) and [creator-doc-specs-instruction.md](creator-doc-specs-instruction.md) | Active | Separates specification-agnostic authoring steps from dynamically resolved specification-library adapters with explicit Layer-2 operational override precedence and compact `--find-spec` lookup. |
 | Generic operational dataset contract | `VP-04` below | Active | Defines structural `1`–`3` level `kebab-case` directory grammar, Git-native direct dataset authoring, and strict plane exclusions while leaving concrete domain naming to each adopting organization's operational catalog. |
 
@@ -90,11 +90,11 @@ Four viewpoints address the stated stakeholder concerns at the system architectu
 
 ## Architecture views
 
-All four views below describe the `2.0.0` architecture of `doc-creator` and its external Layer 1 and Layer 2 integration boundaries. When a view summarizes detailed procedural, adapter, or schema obligations, the linked controlling documents in `doc-creator/instructions/` take precedence for fine-grained rules.
+All four views below describe the `2.1.0` architecture of `doc-creator` and its external Layer 1 and Layer 2 integration boundaries. When a view summarizes detailed procedural, adapter, or schema obligations, the linked controlling documents in `doc-creator/instructions/` take precedence for fine-grained rules.
 
 ### Structural view (`VP-01`)
 
-Represented entity and scope: Standalone `doc-creator/` package layout and external Layer 1 / Layer 2 sibling conventions (release `2.0.0`).
+Represented entity and scope: Standalone `doc-creator/` package layout and external Layer 1 / Layer 2 sibling conventions (version `2.1.0`).
 
 ```text
 <doc-creator-root>/                              # [Layer 1] Autonomous, portable document generator package
@@ -110,7 +110,7 @@ Represented entity and scope: Standalone `doc-creator/` package layout and exter
 │   ├── creator-control-panel-standard.md        # Declarative settings & policy governance standard (STANDARD@core)
 │   └── creator-architecture-description.md      # This two-layer architecture description
 └── scripts/
-    ├── doc-creator.node.mjs                     # Pure zero-dep Node.js ESM CLI v2.0.0 (Option 2A)
+    ├── doc-creator.node.mjs                     # Pure zero-dep Node.js ESM CLI v2.1.0 (Option 2A)
     └── doc-creator.test.mjs                     # Native node:test positive and negative regression suite
 
 External sibling conventions (overridable via CLI flags):
@@ -128,7 +128,7 @@ External sibling conventions (overridable via CLI flags):
 
 ### Behavioral authoring view (`VP-02`)
 
-Represented entity and scope: End-to-end document authoring execution flow and specification-library swappability boundary (release `2.0.0`).
+Represented entity and scope: End-to-end document authoring execution flow and specification-library swappability boundary (version `2.1.0`).
 
 ```text
 Requester
@@ -160,14 +160,14 @@ Requester
 
 ### Configuration and tooling view (`VP-03`)
 
-Represented entity and scope: Unified Control Panel allocation and Option 2A pure Node.js ESM Layer 1 verification tooling (release `2.0.0`).
+Represented entity and scope: Unified Control Panel allocation and Option 2A pure Node.js ESM Layer 1 verification tooling (version `2.1.0`).
 
 | Component | Allocation / status | Architectural responsibility |
 | --- | --- | --- |
 | `doc-creator/config/settings.md` (templated by tracked `settings.example.md`) | `Active (Layer 1, Git-ignored)` | Local active SSOT for all `19` normative non-secret constants (`brand.*`, `developer.*`, `document.*`, `host.*`, `maintainer.*`, `organization`) with sparse workspace override precedence `Task > Workspace override > Host settings`. |
 | `doc-creator/config/markdownlint.jsonc` & `markdownlint-readme.jsonc` | `Tracked policy (Layer 1)` | Sole authoritative host Markdown L1 lint policies (`MD009.code_blocks: false`, `MD010.code_blocks: true`, `noInlineConfig: true`, `fix: false`), separating strict GFM from bounded native `README@core` HTML/alerts. |
 | `doc-creator/config/licenses/` | `Tracked template (Layer 1)` | Neutral SPDX license templates (such as `MIT`) tracked in Git for reproducible first-party package generation. |
-| `doc-creator/scripts/doc-creator.node.mjs` (`2.0.0`) | `Active (Layer 1)` | Pure zero-dependency Node.js ESM CLI (`node:*` built-ins only) owning 19-key `settings.md` checks, spec resolution and `--find-spec`, atomic document writes, generic RFC 4180 CRLF `INDEX.csv` management (supporting Git checkouts, worktrees, and `.git`-less exports), native `AGENTS.md` checks (`--check-agents`), Passive Compressed Dataset Map + fail-closed `Hub Composition Dispatch` verification (`--write-map`, `--check-map`), specification-governed validation (`--check-doc`), and general/native Markdown verification (`--check-markdown [--profile readme]`). |
+| `doc-creator/scripts/doc-creator.node.mjs` (`2.1.0`) | `Active (Layer 1)` | Pure zero-dependency Node.js ESM CLI (`node:*` built-ins only) owning 19-key `settings.md` checks, spec resolution and `--find-spec`, atomic document writes, generic RFC 4180 CRLF `INDEX.csv` management (supporting Git checkouts, worktrees, and `.git`-less exports), read-only coherence checking across datasets with caller-supplied policies (`--check-coherence`), native `AGENTS.md` checks (`--check-agents`), Passive Compressed Dataset Map + fail-closed `Hub Composition Dispatch` verification (`--write-map`, `--check-map`), specification-governed validation (`--check-doc`), and general/native Markdown verification (`--check-markdown [--profile readme]`). |
 | `markdownlint-cli2` | `Required external` | External GFM linter invoked strictly over stdin by `doc-creator.node.mjs` whenever a policy is active (default for all tracked Layer 1 policies); fails closed (`exit 2`) when unavailable. |
 | Layer 2 non-Markdown language verifiers (`bash`, `python`, `data`, `html-css`, `typescript`) | `External (Layer 2)` | Language-specific software verification tooling and Plane 2 linter configs independent of Layer 1 document generation; owned outside `doc-creator/`. |
 

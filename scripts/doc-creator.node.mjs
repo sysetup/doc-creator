@@ -13,6 +13,7 @@
  *   node doc-creator.node.mjs --check-markdown <file...> [--profile <default|readme>] [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]
  *   node doc-creator.node.mjs --write-doc <dest> [--root <dir>] [--workspace <dir>] [--config-dir <dir>] [--mode <0600|0640>] [--revise] [--exception <record>]
  *   node doc-creator.node.mjs --check-index --root <dir>
+ *   node doc-creator.node.mjs --check-coherence --root <dir> [--peer-root <dir>] [--hub <agents-file>] [--allowed-domains <csv>] [--forbid-relpath <relpath>]... [--overlap-threshold <number>] [--format text|json]
  *   node doc-creator.node.mjs --write-index --root <dir>
  *   node doc-creator.node.mjs --check-agents <agents-file...>
  *   node doc-creator.node.mjs --check-map <agents-file> --root <dataset-root>
@@ -26,7 +27,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 /** First-party semantic version of the Layer-1 CLI. */
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 /** Maximum regular file size accepted for YAML and Markdown inputs (1 MiB). */
 export const MAX_FILE_BYTES = 1048576;
@@ -103,7 +104,9 @@ const EXTERNAL_STANDARD_PREFIXES = new Set([
 
 const BODY_RULE_ID_RE = /\b([A-Z]{2,6}\d?|[A-Z]\d)-(\d{2,4})\b/g;
 const BODY_RULE_DEF_RE =
-  /^(?:\|\s*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?(?:\s[^|]*)?\||\s*(?:-|\d+\.)\s+\*\*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?|^#{2,6}\s+.*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?)/;
+  /^(?:\|\s*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?(?:\s[^|]*)?\||\s*(?:-|\d+\.)\s+\*\*`?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?| {0,3}#{2,6}\s+(?:.*[\s`])?([A-Z]{2,6}\d?|[A-Z]\d)-\d{2,4}`?)/;
+const EXCLUDED_HEADING_RE =
+  /^(?:examples?|references?|illustrations?)\b|\breferences$|\b(?:normative|informative|external|related|cross)[\s-]+references?\b/i;
 const MARKDOWNLINT_DIRECTIVE_RE =
   /<!--\s*markdownlint-(?:disable|enable|configure-file|capture|restore)\b/i;
 
@@ -2294,39 +2297,142 @@ export class DocumentValidator {
   }
 
   /**
+   * Compute visual column indentation (4-column tab stops) and stripped slice.
+   * @param {string} line
+   * @returns {{indent: number, rest: string}}
+   */
+  static measureIndent(line) {
+    let col = 0;
+    let idx = 0;
+    while (idx < line.length) {
+      const ch = line[idx];
+      if (ch === ' ') {
+        col += 1;
+      } else if (ch === '\t') {
+        col += 4 - (col % 4);
+      } else {
+        break;
+      }
+      idx += 1;
+    }
+    return {indent: col, rest: line.slice(idx)};
+  }
+
+  /**
    * Collects rule-ID prefixes locally defined inside a Markdown document body
-   * (table column 1, bold list items, or headings outside fenced code blocks).
+   * (table column 1, bold list items, or headings outside fenced/indented code
+   * blocks and reference/example sections).
    * @param {string[]} lines
    * @param {number} startIndex
    * @returns {Set<string>}
    */
   static extractLocalDefinedPrefixes(lines, startIndex) {
     const prefixes = new Set();
-    let fenceChar = '';
-    let fenceLen = 0;
-    for (let i = startIndex; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (fenceChar !== '') {
-        const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ ]*$/);
-        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-          fenceChar = '';
-          fenceLen = 0;
-        }
-        continue;
-      }
-      const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
-        fenceChar = openMatch[1][0];
-        fenceLen = openMatch[1].length;
-        continue;
-      }
-      const dm = BODY_RULE_DEF_RE.exec(line);
+    for (const {raw} of DocumentValidator.operativeBodyLines(lines, startIndex)) {
+      const dm = BODY_RULE_DEF_RE.exec(raw);
       const prefix = dm ? (dm[1] || dm[2] || dm[3]) : null;
       if (prefix && !EXTERNAL_STANDARD_PREFIXES.has(prefix)) {
         prefixes.add(prefix);
       }
     }
     return prefixes;
+  }
+
+  /** Iterate body lines outside fenced and indented code blocks, preserving source offsets. */
+  static *bodyLineIndices(lines, startIndex) {
+    let fenceChar = '';
+    let fenceLen = 0;
+    let fenceBaseIndent = 0;
+    /** @type {number[]} */
+    const listIndents = [];
+    for (let i = startIndex; i < lines.length; i += 1) {
+      const {indent, rest} = DocumentValidator.measureIndent(lines[i]);
+      if (fenceChar !== '') {
+        if (indent <= fenceBaseIndent + 3) {
+          const closeMatch = rest.match(/^(`{3,}|~{3,})[ \t]*$/);
+          if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+            fenceChar = '';
+            fenceLen = 0;
+            fenceBaseIndent = 0;
+          }
+        }
+        continue;
+      }
+      if (rest === '') {
+        yield i;
+        continue;
+      }
+      while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
+        listIndents.pop();
+      }
+      const baseIndent = listIndents.length > 0 ? listIndents[listIndents.length - 1] : 0;
+      if (indent - baseIndent >= 4) {
+        continue;
+      }
+      const openMatch = rest.match(/^(`{3,}|~{3,})(.*)$/);
+      if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        fenceBaseIndent = baseIndent;
+        continue;
+      }
+      const listMatch = rest.match(/^([-+*]|\d{1,9}[.)])([ \t]+|$)/);
+      if (listMatch) {
+        const markerEnd = indent + listMatch[1].length;
+        let contentCol = markerEnd;
+        for (const ch of listMatch[2]) {
+          contentCol += ch === '\t' ? 4 - (contentCol % 4) : 1;
+        }
+        const spacesAfter = contentCol - markerEnd;
+        const contentIndent = spacesAfter === 0 || spacesAfter >= 5 ? markerEnd + 1 : contentCol;
+        listIndents.push(contentIndent);
+      }
+      yield i;
+    }
+  }
+
+  /** Yield operative body lines outside code blocks, excluded sections, and reference tables. */
+  static *operativeBodyLines(lines, startIndex) {
+    let excludedDepth = 0;
+    let rollbackDepth = 0;
+    let referenceTable = false;
+    for (const i of DocumentValidator.bodyLineIndices(lines, startIndex)) {
+      const raw = lines[i];
+      const heading = /^ {0,3}(#{2,6})\s+(.+?)\s*$/.exec(raw);
+      if (heading) {
+        const depth = heading[1].length;
+        if (depth <= excludedDepth) excludedDepth = 0;
+        if (depth <= rollbackDepth) rollbackDepth = 0;
+        if (!excludedDepth && EXCLUDED_HEADING_RE.test(heading[2])) {
+          excludedDepth = depth;
+        }
+        if (/^rollback procedure$/i.test(heading[2])) rollbackDepth = depth;
+      }
+      if (excludedDepth) continue;
+      const line = raw.trim();
+      const cell = /^\|\s*([^|]+)\|/.exec(line);
+      if (!cell) referenceTable = false;
+      if (cell && /^\s*\|\s*:?-{3,}:?\s*\|/.test(lines[i + 1] ?? '')) {
+        referenceTable = /\b(?:examples?|references?|referenced|related)\b/i.test(cell[1]);
+      }
+      if (referenceTable) continue;
+      yield {i, raw, line, heading, cell, rollbackDepth};
+    }
+  }
+
+  /** Yield declarations only, never mentions in prose, ranges or reference inventories. */
+  static *definitions(lines, startIndex) {
+    for (const {i, line, heading, cell, rollbackDepth} of DocumentValidator.operativeBodyLines(lines, startIndex)) {
+      const lead = /^(?:(?:[-+*]|\d+\.)\s+)?\*\*(.+?)\*\*/.exec(line);
+      const label = (cell?.[1] ?? heading?.[2] ?? lead?.[1] ?? '').trim();
+      const match = /^(?:\*\*)?`?([A-Z]{2,6}\d?|[A-Z]\d)-(\d{2,3})`?(?:\*\*)?(?=$|[\s:.])/.exec(label);
+      if (!match || EXTERNAL_STANDARD_PREFIXES.has(match[1])) continue;
+      if (/^\s*(?:[-–—]|through|to)\s*`?(?:[A-Z]+\d?-)?\d{2,3}\b/.test(label.slice(match[0].length))) continue;
+      const [, prefix, digits] = match;
+      // Numbered rollback substeps are scoped to their enclosing procedure.
+      const local = rollbackDepth > 0 && digits.length === 2 && /^\d+\.\s+/.test(line);
+      yield {id: `${prefix}-${digits}`, prefix, line: i + 1, local};
+    }
   }
 
   /**
@@ -3763,9 +3869,11 @@ export class DocumentValidator {
 export class CatalogManager {
   /**
    * @param {DocumentValidator} [validator]
+   * @param {Function} [onDocument] Inspect validated leaves during a strict coherence scan.
    */
-  constructor(validator = new DocumentValidator()) {
+  constructor(validator = new DocumentValidator(), onDocument = undefined) {
     this.validator = validator;
+    this.onDocument = onDocument;
   }
 
   /**
@@ -3891,11 +3999,13 @@ export class CatalogManager {
       const fullPath = path.join(currentDir, entry.name);
       const st = lstatOrNull(fullPath);
       if (st === null) {
+        if (this.onDocument) throw new CliError(2, `Catalog entry disappeared: ${fullPath}`);
         continue;
       }
       if (st.isSymbolicLink()) {
         throw new CliError(2, `Symlink prohibited inside catalog tree: ${fullPath}`);
       }
+      if (this.onDocument) assertNoWorldWrite(fullPath, 'Dataset entry');
 
       if (depth === 0 && entry.name === 'INDEX.csv') {
         if (!st.isFile()) {
@@ -3952,6 +4062,7 @@ export class CatalogManager {
           continue;
         }
         const domain = relPosix.split('/')[0];
+        this.onDocument?.(relPosix, doc);
         rows.push({
           domain,
           title: String(doc.frontmatter.title),
@@ -5165,6 +5276,180 @@ export function writeDocument(parsed, loaded, options = {}) {
   );
 }
 
+/** One invocation owns the policy, definition indexes and returned diagnostics. */
+class CoherenceCheck {
+  constructor() {
+    this.options = new Map();
+    this.forbidden = new Set();
+    this.domains = null;
+    this.threshold = 0.6;
+    this.documents = [];
+    this.ids = new Map();
+    this.titles = new Map();
+    this.summaries = new Map();
+    this.series = new Map();
+    this.diagnostics = [];
+    this.sharedDomainSeries = [];
+    this.overlaps = [];
+  }
+
+  /** Validate singleton options at the CLI boundary. */
+  setOption(flag, value) {
+    if (flag === '--forbid-relpath') {
+      const parts = value.split('/');
+      const name = parts.pop();
+      if (parts.length < 1 || parts.length > 3 || !parts.every((part) => DIR_SEGMENT_RE.test(part)) ||
+          !DOC_BASENAME_RE.test(name) || this.forbidden.has(value)) {
+        throw new CliError(2, `Invalid or repeated ${flag}: ${value}`);
+      }
+      this.forbidden.add(value);
+      return;
+    }
+    if (this.options.has(flag)) throw new CliError(2, `Duplicate ${flag}.`);
+    if (flag === '--allowed-domains') {
+      const domains = value.split(',');
+      this.domains = new Set(domains);
+      if (domains.length !== this.domains.size || !domains.every((domain) => DIR_SEGMENT_RE.test(domain))) {
+        throw new CliError(2, 'Expected comma-separated unique domain names.');
+      }
+    } else if (flag === '--overlap-threshold') {
+      const threshold = Number(value);
+      if (!/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) ||
+          !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+        throw new CliError(2, 'Expected a finite decimal threshold in (0, 1].');
+      }
+      this.threshold = threshold;
+    } else if (flag === '--format' && value !== 'text' && value !== 'json') {
+      throw new CliError(2, 'Expected --format text or json.');
+    }
+    this.options.set(flag, value);
+  }
+
+  /** Resolve every segment before any inventory or map read. */
+  static checkedPath(input, label) {
+    if (input.split(path.sep).includes('..')) throw new CliError(2, `Traversal in ${label}.`);
+    const resolved = assertNoSymlinkPath(input, label);
+    for (let part = resolved; part !== path.dirname(part); part = path.dirname(part)) {
+      assertNoWorldWrite(part, label);
+    }
+    return resolved;
+  }
+
+  /** Keep the first occurrence as a stable witness for every duplicate. */
+  register(index, value, location, code) {
+    const first = index.get(value);
+    if (first) {
+      this.diagnostics.push({code, locations: [first, location], value});
+    } else {
+      index.set(value, location);
+    }
+  }
+
+  inspect(dataset, relative, doc) {
+    const lines = doc.text.split('\n');
+    const location = (line) => ({dataset, line, path: relative});
+    const field = (name) => lines.findIndex((line) => line.startsWith(name + ':')) + 1;
+    if (dataset === 'root') {
+      const domain = relative.split('/')[0];
+      if (this.domains && !this.domains.has(domain)) {
+        this.diagnostics.push({code: 'disallowed-domain', locations: [location(1)], value: domain});
+      }
+      if (this.forbidden.has(relative)) {
+        this.diagnostics.push({code: 'forbidden-path', locations: [location(1)], value: relative});
+      }
+    }
+    const normalize = (value) => value.trim().toLowerCase().replace(/\s+/g, ' ');
+    this.register(this.titles, normalize(doc.frontmatter.title), location(field('title')), 'duplicate-title');
+    this.register(this.summaries, normalize(doc.summary), location(field('description')), 'duplicate-summary');
+
+    const localIds = new Map();
+    const start = lines.indexOf('---', 1) + 1;
+    for (const {id, prefix, line, local} of DocumentValidator.definitions(lines, start)) {
+      const here = location(line);
+      this.register(local ? localIds : this.ids, id, here, 'duplicate-id');
+      if (local) continue;
+      const key = dataset + ':' + prefix;
+      if (!this.series.has(key)) this.series.set(key, {owners: new Map(), ids: new Set(), disjoint: true});
+      const series = this.series.get(key);
+      if (series.ids.has(id)) series.disjoint = false;
+      series.ids.add(id);
+      if (!series.owners.has(relative)) series.owners.set(relative, here);
+    }
+
+    const topics = new Set(doc.frontmatter.topics);
+    const excluded = Boolean(doc.frontmatter.not_for?.length);
+    const here = location(field('topics'));
+    for (const other of this.documents) {
+      let common = 0;
+      for (const topic of topics) if (other.topics.has(topic)) common += 1;
+      const value = common / (topics.size + other.topics.size - common);
+      if (value < this.threshold) continue;
+      const locations = [other.location, here];
+      if (excluded && other.excluded) {
+        this.overlaps.push({code: 'bounded-overlap', locations, value});
+      } else {
+        this.diagnostics.push({code: 'unbounded-overlap', locations, value});
+      }
+    }
+    this.documents.push({topics, excluded, location: here});
+  }
+
+  scan(dataset, root) {
+    const manager = new CatalogManager(new DocumentValidator(),
+      (relative, doc) => this.inspect(dataset, relative, doc));
+    const {rows, violations} = manager.scanRoot(assertRealDirectory(root, 'Dataset root'));
+    if (violations.length || !rows.length) {
+      throw new CliError(2, `Invalid or empty ${dataset} dataset: ${root}`, violations);
+    }
+  }
+
+  check(rootDir) {
+    const root = CoherenceCheck.checkedPath(rootDir, 'Dataset root');
+    this.scan('root', root);
+    if (this.options.has('--peer-root')) {
+      const peer = CoherenceCheck.checkedPath(this.options.get('--peer-root'), 'Peer root');
+      if (root === peer || root.startsWith(peer + path.sep) || peer.startsWith(root + path.sep)) {
+        throw new CliError(2, 'Dataset and peer roots must be disjoint.');
+      }
+      this.scan('peer', peer);
+    }
+    for (const [key, {owners, disjoint}] of this.series) {
+      if (owners.size < 2) continue;
+      const value = key.split(':')[1];
+      const locations = [...owners.values()];
+      const domains = new Set([...owners.keys()].map((name) => name.split('/')[0]));
+      if (domains.size > 1) {
+        this.diagnostics.push({code: 'cross-domain-prefix', locations, value});
+      } else if (disjoint) {
+        this.sharedDomainSeries.push({code: 'shared-domain-series', locations, value});
+      }
+    }
+    if (this.options.has('--hub')) {
+      const hub = CoherenceCheck.checkedPath(this.options.get('--hub'), 'Hub file');
+      try {
+        new CatalogManager().checkIndex(root);
+        new DatasetMapManager().checkMap(hub, root);
+      } catch (err) {
+        if (!(err instanceof CliError) || err.exitCode !== 1) throw err;
+        for (const value of err.details.length ? err.details : [err.message]) {
+          this.diagnostics.push({code: 'hub-mismatch', locations: [], value});
+        }
+      }
+    }
+    const sortRecords = (records) => records.sort((a, b) => {
+      const left = JSON.stringify(a);
+      const right = JSON.stringify(b);
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return {
+      diagnostics: sortRecords(this.diagnostics),
+      documents: this.documents.length,
+      overlaps: sortRecords(this.overlaps),
+      sharedDomainSeries: sortRecords(this.sharedDomainSeries),
+    };
+  }
+}
+
 /**
  * CLI argument parser and command dispatcher.
  */
@@ -5208,6 +5493,10 @@ export class CliRunner {
       '    Use a doc-creator-exception fenced YAML block: criterion (CPS-003), status (approved), approver (base maintainer.role),',
       '    mode ("0640"), destination (workspace-relative or absolute), rationale, controls, approved_on and expires_on (UTC YYYY-MM-DD, exclusive expiry).',
       '  node doc-creator.node.mjs --check-index --root <dir>',
+      '  node doc-creator.node.mjs --check-coherence --root <dir> [--peer-root <dir>] [--hub <agents-file>]',
+      '    [--allowed-domains <csv>] [--forbid-relpath <relpath>]... [--overlap-threshold <number>] [--format text|json]',
+      '    Check declared IDs, domain ownership, titles, opening summaries and topic boundaries (default threshold 0.60).',
+      '    Domain and path restrictions apply only to the primary root. --hub checks the live index, map and dispatch.',
       '  node doc-creator.node.mjs --write-index --root <dir>',
       '  node doc-creator.node.mjs --check-agents <agents-file...>',
       '    Validate native AGENTS.md encoding, line-1 H1 without YAML frontmatter, heading hierarchy, duplicate sibling headings,',
@@ -5271,6 +5560,7 @@ export class CliRunner {
    *   specsRoot: string | null,
    *   specsAdapter: string | null,
    *   specsCatalog: string | null,
+   *   coherence: CoherenceCheck | null,
    *   files: string[],
    * }}
    */
@@ -5300,6 +5590,7 @@ export class CliRunner {
     let specsRoot = null;
     let specsAdapter = null;
     let specsCatalog = null;
+    let coherence = null;
     const files = [];
     let endOfOptions = false;
 
@@ -5430,6 +5721,20 @@ export class CliRunner {
         case '--check-index':
           setMode('check-index');
           break;
+        case '--check-coherence':
+          setMode('check-coherence');
+          coherence ??= new CoherenceCheck();
+          break;
+        case '--peer-root':
+        case '--hub':
+        case '--allowed-domains':
+        case '--forbid-relpath':
+        case '--overlap-threshold':
+        case '--format':
+          coherence ??= new CoherenceCheck();
+          coherence.setOption(arg, requireOptionValue(arg, i));
+          i += 1;
+          break;
         case '--write-index':
           setMode('write-index');
           break;
@@ -5516,6 +5821,7 @@ export class CliRunner {
       specsRoot,
       specsAdapter,
       specsCatalog,
+      coherence,
       files,
     };
     this.validateModeOptions(parsed);
@@ -5527,6 +5833,9 @@ export class CliRunner {
    * @param {ReturnType<CliRunner['parseArgs']>} parsed
    */
   validateModeOptions(parsed) {
+    if (parsed.coherence && parsed.mode !== 'check-coherence') {
+      throw new CliError(2, 'Coherence options require --check-coherence.');
+    }
     if ((parsed.revise || parsed.exception !== null || parsed.fileMode !== null) && parsed.mode !== 'write-doc') {
       throw new CliError(2, '--mode, --revise, and --exception require --write-doc.');
     }
@@ -5628,6 +5937,7 @@ export class CliRunner {
           throw new CliError(2, '--check-markdown requires at least one <file> argument.');
         }
         break;
+      case 'check-coherence':
       case 'check-index':
       case 'write-index':
         rejectExtras({rootDir: true});
@@ -5848,6 +6158,21 @@ export class CliRunner {
         }
         this.stdout(summary);
         return 0;
+      }
+
+      case 'check-coherence': {
+        const result = parsed.coherence.check(parsed.rootDir);
+        if (parsed.coherence.options.get('--format') === 'json') {
+          this.stdout(JSON.stringify(result) + '\n');
+        } else {
+          for (const {code, locations, value} of result.diagnostics) {
+            const at = locations.map((item) => `${item.dataset}/${item.path}:${item.line}`);
+            this.stderr(`${code}: ${value} ${at.join(' and ')}\n`);
+          }
+          this.stdout(`Coherence: ${result.documents} document(s), ${result.diagnostics.length} violation(s), ` +
+            `${result.sharedDomainSeries.length} shared series, ${result.overlaps.length} bounded overlap(s).\n`);
+        }
+        return result.diagnostics.length ? 1 : 0;
       }
 
       case 'check-map': {

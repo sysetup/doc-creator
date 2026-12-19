@@ -63,7 +63,7 @@ Process ownership inherits the default maintainer declared in `../config/setting
 | --- | --- | --- | --- |
 | `Documentation Authority` (`maintainer.role` in `../config/settings.md`) | Accountable process owner for this procedure, declarative settings defaults, tracked Markdown L1 policies, and quality controls. | Approves procedure revisions, settings contract exceptions, and validator-policy reconfigurations. | Escalates unresolved organizational or policy conflicts to the repository owner. |
 | `Author` | Executing agent or operator performing preflight checks, adapter invocation, drafting, atomic writing, conditional dataset catalog updates, and verification. | Executes routine workflow steps within authorized write boundaries; MUST NOT waive holds, invent specifications, or override destination containment. | Escalates missing specifications, destination conflicts, or access blocks to the `Requester`; escalates configuration or tooling defects to the `Documentation Authority`. |
-| `Requester` (receiving role) | Commissioning user, team, or workflow defining the document's subject, verified facts, and authorized output destination or operational dataset repository. | Authorizes explicit destination paths or dataset repository edits, clarifies missing project facts, resolves scope ambiguity, and provides written direction for missing-specification holds. | Escalates package or configuration defects to the `Documentation Authority`. |
+| `Requester` (receiving role) | Commissioning user, team, or workflow defining the document's subject, verified facts, and authorized output destination or operational dataset repository. | Authorizes explicit destination paths or dataset repository edits, clarifies missing project facts, resolves scope ambiguity, and provides written direction for missing-specification holds. Only the requesting user may approve a bounded Markdown L1 exception. | Escalates package or configuration defects to the `Documentation Authority`. |
 | `Reviewer` (conditional independent check) | Independent verifier engaged only when the receiving workflow requires segregation of duties before acceptance or merge. | Independently audits the finished file and CLI verification output; refuses acceptance if verification fails or holds remain open. | Returns nonconforming outputs to the `Author` and reports unresolved disputes to the `Documentation Authority`. |
 
 A role's participation in an activity MUST NOT be treated as authority to approve or release a hold unless that release right is explicitly assigned above. Silence or inferred intent never releases a hold.
@@ -138,6 +138,15 @@ Layer 1 (`doc-creator/`) is the sole owner of universal Markdown L1 syntax and m
 - **Branding discipline (`CPS-010`):** Omit `brand.*` ASCII banners, taglines, and website footers by default unless explicitly requested by the `Requester` or mandated by the bound contract—specifically, first-party repository-root `README.md` (`README@core` native projection) automatically projects declared `Organization and Branding` keys (`organization`, `brand.ascii`, `brand.tagline`, `brand.website`) from `config/settings.md` absent an explicit opt-out, while subpackages, unbranded projects, and third-party repositories omit branding headers and preserve existing rights.
 - **Verification scope and source preservation:** Route specification-governed standalone documents to `--check-doc`, native `AGENTS.md` to `--check-agents` (+ `--check-map`), native `README.md` to `--check-markdown --profile readme`, and general/other native Markdown to `--check-markdown`. Verification MUST inspect `100%` of the declared file inventory, leave source bytes unchanged, execute zero snippets, and perform zero network access.
 
+**Markdown L1 exceptions.** For each request, the `Author` records six fields in the authorized conversation or external change record, outside the document under review. Record the criterion by its rule label and specific requirement, the exact document and revision, technical rationale, bounded scope, compensating controls and expiry date or review trigger. Technical review grants no approval. File permissions and configuration follow their separate controls. All required checks and holds remain in force.
+
+The `Author` evaluates the claim in order and stops at the first matching case.
+
+1. **Protected rule:** Reject any waiver of security boundaries, source rights or the ban on inline lint suppression, even with approval (`fail-closed`).
+1. **Undecided request:** Escalate to the requesting user (`escalate-to-authority`). Keep enforcing the rule and reassess from the first case after a written decision.
+1. **Valid approval:** Apply the exception only if the requesting user explicitly approved it in the external record with all six fields, the document and revision fall within scope, and neither expiry nor a review trigger has been reached (`pass` within that scope only).
+1. **All other claims:** Reject the exception and enforce the rule (`fail-closed`).
+
 ### CLI invocation reference
 
 Use the Layer 1 CLI at `<doc-creator-root>/scripts/doc-creator.node.mjs` across `DAP-01`, `DAP-02`, `DAP-05`, and `DAP-06` (exit `0` = pass, `1` = validation violation, `2` = usage, symlink, permission, filesystem, or unavailable configured-validator failure):
@@ -204,8 +213,8 @@ Record retention and access control follow the owning workspace's version-contro
 
 The `Documentation Authority` (`maintainer.role` in `../config/settings.md`) owns maintenance of this procedure. Review and revise this document whenever any of the following change triggers occurs:
 
-- `../scripts/doc-creator.node.mjs` changes CLI flags, exit codes, or validation rules.
-- `../config/settings.md`, `../config/markdownlint.jsonc`, or `../config/markdownlint-readme.jsonc` changes declarative keys, lint rules, permission rules, or override precedence.
+- The Markdown renderer, verification engine (`../scripts/doc-creator.node.mjs`) or either lint policy (`../config/markdownlint.jsonc` or `../config/markdownlint-readme.jsonc`) changes.
+- `../config/settings.md` changes declarative keys, permission rules or override precedence.
 - Universal GFM / Markdown L1 authoring rules or verification behavior change.
 - An abnormal execution reveals an unhandled failure mode or ambiguity in hold authority.
 

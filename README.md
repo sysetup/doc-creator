@@ -13,7 +13,7 @@
 
 ## Overview
 
-`doc-creator` (version [2.0.0](CHANGELOG.md#200)) is a standalone, portable Layer 1 document generator package for authoring, validating, writing, and indexing specification-governed and general GitHub Flavored Markdown (GFM) documentation.
+`doc-creator` (version [2.1.0](CHANGELOG.md#unreleased)) is a standalone, portable Layer 1 document generator package for authoring, validating, writing, and indexing specification-governed and general GitHub Flavored Markdown (GFM) documentation.
 
 The package pairs a zero-dependency Node.js ESM CLI ([scripts/doc-creator.node.mjs](scripts/doc-creator.node.mjs)) using `node:*` built-in modules only with four governing instruction documents under `instructions/`, a neutral declarative Markdown settings template ([config/settings.example.md](config/settings.example.md)), tracked Markdown L1 policies ([config/markdownlint.jsonc](config/markdownlint.jsonc) and [config/markdownlint-readme.jsonc](config/markdownlint-readme.jsonc)), neutral SPDX license templates under `config/licenses/`, and a native `node:test` regression suite ([scripts/doc-creator.test.mjs](scripts/doc-creator.test.mjs)).
 
@@ -40,7 +40,7 @@ The package implements the two-layer architecture specified in [instructions/cre
 | `instructions/creator-doc-specs-instruction.md` | Default `doc-specs` catalog adapter work instruction (`WORK-INSTRUCTION@core`) covering `--find-spec`, Layer-2 override precedence, projections, and dataset placement. |
 | `instructions/creator-control-panel-standard.md` | Binding standard (`STANDARD@core`) governing the 19-key declarative settings contract, non-world-writable permissions, workspace overrides, and `CPS-003` exceptions. |
 | `instructions/creator-architecture-description.md` | System architecture description (`ARCHITECTURE-DESCRIPTION@core`) covering layer boundaries, authoring control flow, and the generic operational dataset taxonomy contract. |
-| `scripts/doc-creator.node.mjs` | Zero-dependency Node.js ESM CLI (`2.0.0`) for settings validation, spec resolution and search, document/Markdown/agent checks, atomic writes, RFC 4180 `INDEX.csv` indexing, and Passive Compressed Dataset Map + Dispatch verification. |
+| `scripts/doc-creator.node.mjs` | Zero-dependency Node.js ESM CLI (`2.1.0`) for settings validation, spec resolution and search, document/Markdown/agent checks, atomic writes, RFC 4180 `INDEX.csv` indexing, operational dataset coherence, and Passive Compressed Dataset Map + Dispatch verification. |
 | `scripts/doc-creator.test.mjs` | Native `node:test` positive and negative regression test suite. |
 | `CHANGELOG.md` | Version history following Keep a Changelog `1.1.0`. |
 | `CONTRIBUTING.md` | Engineering standards, repository hygiene rules, and pre-submission checks. |
@@ -90,7 +90,7 @@ Run `node scripts/doc-creator.node.mjs --help` for live command syntax.
 | Command | Summary |
 | --- | --- |
 | `--help`, `-h` | Print CLI usage, option details, and exit codes. |
-| `--version`, `-V` | Print the package version (`2.0.0`). |
+| `--version`, `-V` | Print the package version (`2.1.0`). |
 | `--check-config [--config-dir <dir>] [--workspace <dir>] [--markdownlint-config <path>]` | Validate all 19 required keys and positive-integer `document.review_cycle_months` in `config/settings.md`, non-world-writable permissions (`mode & 0o002 === 0`), full-ancestor symlink absence, sparse workspace overrides, `config/licenses/`, and tracked `markdownlint*.jsonc` prerequisites. |
 | `--resolve-specs [--config-dir <dir>] [--workspace <dir>] [--specs-root <dir>] [--specs-adapter <file>] [--specs-catalog <relpath>]` | Resolve and verify non-symlink, non-world-writable `root`, `adapter`, `catalog` (and optional `CATALOG.json`), emitting deterministic JSON without requiring `settings.md`. |
 | `--find-spec [--id <spec-id>] [--family <family>] [--query <text>] [--limit <n>] [<query...>]` | Query Tier-1 specification `INDEX.csv` and read only shortlisted `.spec.md` frontmatter blocks without loading derived `CATALOG.json`. |
@@ -102,12 +102,27 @@ Run `node scripts/doc-creator.node.mjs --help` for live command syntax.
 | `--check-agents <agents-file...>` | Validate native `AGENTS.md` files for UTF-8/LF/zero-tabs, line-1 H1 without frontmatter, heading hierarchy, sibling duplicate headings, raw HTML ban, closed fences, `- **Key:** Value` syntax (rejecting `*`/`+`), section key uniqueness, zero-implicit-authority clause, and `24,000`-byte ceiling strictly on mapped hubs. |
 | `--check-map <agents-file> --root <dataset-root>` | Verify 1:1 parity between the Passive Compressed Dataset Map in `<agents-file>` and `<dataset-root>/INDEX.csv`, validate `Hub Composition Dispatch` paths fail-closed, and enforce the `24,000`-byte hub ceiling. |
 | `--write-map <agents-file> --root <dataset-root>` | Deterministically synthesize and atomically write the Passive Compressed Dataset Map inside `<agents-file>` from `<dataset-root>/INDEX.csv` within the `24,000`-byte hub ceiling. |
+| `--check-coherence --root <dir> [--peer-root <dir>] [--hub <agents-file>] [--allowed-domains <csv>] [--forbid-relpath <relpath>]... [--overlap-threshold <number>] [--format text\|json]` | Scan operational leaves at directory depths 1–3 without writing. Use a separate peer root to include a second dataset. With `--hub`, verify the live primary index, map and dispatch paths. |
 
 Exit codes:
 
 - `0`: Success.
 - `1`: Validation violation.
 - `2`: Usage error, symlink/world-write/filesystem/prerequisite failure, or unavailable configured validator.
+
+### Dataset coherence
+
+From a workspace containing the package and an operational dataset, run:
+
+```bash
+node doc-creator/scripts/doc-creator.node.mjs --check-coherence --root doc-operations --format json
+```
+
+Use nonempty, disjoint roots without symlinks or world-writable paths. Supply a comma-separated list of unique top-level names to `--allowed-domains` and repeat `--forbid-relpath` for distinct relative leaf paths. These policies apply only to the primary root. Run `--check-doc` separately for full document validation.
+
+- **Ownership.** Within and across roots, duplicate titles, opening description sentences and full rule IDs fail. The checker trims text, folds case and collapses whitespace. It recognizes two-digit steps and three-digit criteria at the start of first table cells, headings and bold leads, including list items. It skips fenced examples, references in prose, reference tables, example and reference sections, ranges and reserved external series. Numbered two-digit substeps under `Rollback procedure` have document-local scope. Within each dataset a prefix spanning top-level domains fails. Disjoint series within one domain are informational.
+- **Topics.** For each pair, divide the size of the topic intersection by the size of the union. At or above the threshold (default `0.60`, valid range `0 < t <= 1`), both documents must have nonempty `not_for` exclusions. Bounded overlaps are informational.
+- **Results.** Text is the default. JSON reports the total `documents` and sorted `diagnostics`, `overlaps` and `sharedDomainSeries`. Each record contains a `code`, `locations` and a `value`. Collision locations identify both sources by `dataset` (`root` or `peer`), relative `path` and one-based `line`. Exit `0` means no violations, `1` reports violations and `2` rejects invalid arguments or input trees.
 
 ## Swapping specification libraries
 
